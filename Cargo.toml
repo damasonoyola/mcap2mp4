@@ -3,7 +3,7 @@ name = "mcap2mp4"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Turns camera recordings (MCAP with H.264 video) into MP4 files without re-encoding"
+description = "Turns camera recordings (MCAP with H.264 or H.265 video) into MP4 files"
 
 [build-dependencies]
 tauri-build = "2"
