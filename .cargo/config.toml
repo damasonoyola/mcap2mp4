@@ -1,0 +1,9 @@
+# Windows gives a program's main thread 1 MB of stack, against 8 MB on Linux and macOS.
+# Generating the FFmpeg bindings needs more than 1 MB, and that runs in a build script's
+# main thread, so the build crashes with a stack overflow. This link option gives every
+# program built here, build scripts included, the same 8 MB as the other systems.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
