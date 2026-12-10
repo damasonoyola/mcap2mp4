@@ -19,6 +19,10 @@ const GAP_NS: u64 = 1_000_000_000;
 /// pause, with the picture frozen until recording picks up again.
 const MAX_PAUSE_NS: u64 = 5 * 60 * 1_000_000_000;
 
+/// The most frames kept while waiting for the start of a time range. Cameras send a
+/// keyframe every few frames to every few seconds; this is far more than that.
+const MAX_RUN_UP_FRAMES: usize = 2000;
+
 /// Spacing given to the first frame after the recorded clock jumps back, when the
 /// camera's own frame spacing has not been seen yet.
 const DEFAULT_STEP_NS: u64 = 100_000_000;
@@ -98,6 +102,8 @@ impl std::error::Error for Cancelled {}
 #[derive(Debug, Default)]
 pub struct Scan {
     pub recordings: Vec<PathBuf>,
+    /// `.mp4` videos, only when asked for (see [`scan_media`]); the converter never sees them.
+    pub videos: Vec<PathBuf>,
     /// One plain sentence for each folder or entry that was skipped.
     pub skipped: Vec<String>,
 }
@@ -108,7 +114,19 @@ pub struct Scan {
 /// system folder does not stop the scan of a whole drive. A folder reached a second time
 /// (a link back to a parent) is read once. An empty result is not an error here.
 pub fn scan_recordings(inputs: &[PathBuf]) -> Result<Scan> {
-    fn walk(dir: &Path, seen: &mut HashSet<PathBuf>, scan: &mut Scan) {
+    scan(inputs, false)
+}
+
+/// As [`scan_recordings`], and also lists `.mp4` videos for the viewer. A folder's videos
+/// are listed only when the folder holds no recordings: a folder of recordings usually has
+/// an `mp4` folder with the videos made from them, and those must not open as more
+/// cameras. A video named directly is always listed.
+pub fn scan_media(inputs: &[PathBuf]) -> Result<Scan> {
+    scan(inputs, true)
+}
+
+fn scan(inputs: &[PathBuf], with_videos: bool) -> Result<Scan> {
+    fn walk(dir: &Path, seen: &mut HashSet<PathBuf>, scan: &mut Scan, with_videos: bool) {
         match dir.canonicalize() {
             Ok(real) => {
                 if !seen.insert(real) {
@@ -141,12 +159,11 @@ pub fn scan_recordings(inputs: &[PathBuf]) -> Result<Scan> {
                 }
             };
             if path.is_dir() {
-                walk(&path, seen, scan);
-            } else if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("mcap"))
-            {
+                walk(&path, seen, scan, with_videos);
+            } else if has_extension(&path, "mcap") {
                 scan.recordings.push(path);
+            } else if with_videos && has_extension(&path, "mp4") {
+                scan.videos.push(path);
             }
         }
     }
@@ -155,7 +172,13 @@ pub fn scan_recordings(inputs: &[PathBuf]) -> Result<Scan> {
     let mut seen = HashSet::new();
     for input in inputs {
         if input.is_dir() {
-            walk(input, &mut seen, &mut scan);
+            let (recordings, videos) = (scan.recordings.len(), scan.videos.len());
+            walk(input, &mut seen, &mut scan, with_videos);
+            if scan.recordings.len() > recordings {
+                scan.videos.truncate(videos);
+            }
+        } else if with_videos && has_extension(input, "mp4") && input.exists() {
+            scan.videos.push(input.clone());
         } else if input.exists() {
             scan.recordings.push(input.clone());
         } else {
@@ -165,6 +188,29 @@ pub fn scan_recordings(inputs: &[PathBuf]) -> Result<Scan> {
     scan.recordings
         .sort_by(|a, b| (a.parent(), a.file_name()).cmp(&(b.parent(), b.file_name())));
     scan.recordings.dedup();
+    scan.videos
+        .sort_by(|a, b| (a.parent(), a.file_name()).cmp(&(b.parent(), b.file_name())));
+    scan.videos.dedup();
+    Ok(scan)
+}
+
+/// `inputs` without the `.mp4` files named in them: the viewer opens those, but they are
+/// already videos, so the converter must not be given them.
+pub fn without_videos(inputs: &[PathBuf]) -> Vec<PathBuf> {
+    let is_video = |path: &PathBuf| path.is_file() && has_extension(path, "mp4");
+    inputs.iter().filter(|p| !is_video(p)).cloned().collect()
+}
+
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}
+
+/// An error for a scan that found no recording and no video.
+pub fn require_media(scan: Scan) -> Result<Scan> {
+    if scan.videos.is_empty() {
+        return require_recordings(scan);
+    }
     Ok(scan)
 }
 
@@ -283,6 +329,8 @@ struct Track {
     current: Option<Part>,
     parts: Vec<Part>,
     needs_keyframe: bool,
+    /// Frames since the last keyframe, kept while a time range has not started yet.
+    run_up: Vec<(u64, Vec<u8>)>,
     last: Option<u64>,
     /// Added to recorded times so the video's own clock never runs backwards.
     shift: u64,
@@ -311,6 +359,7 @@ impl Track {
             current: None,
             parts: Vec::new(),
             needs_keyframe: true,
+            run_up: Vec::new(),
             last: None,
             shift: 0,
             step: DEFAULT_STEP_NS,
@@ -362,18 +411,59 @@ impl Track {
             self.problem = Some(format!("{format} video is not supported, only H.264"));
             return Ok(());
         }
-        if !Self::in_range(options, frame) {
+        if options.end.is_some_and(|end| frame.log_time > end) {
             return Ok(());
         }
+        if options.start.is_some_and(|start| frame.log_time < start) {
+            self.keep_run_up(frame);
+            return Ok(());
+        }
+        // Unless the first frame in the range is a keyframe, it builds on the frames since
+        // the keyframe before it, so the video starts with those: just before the start
+        // asked for, never after it.
+        let run_up = std::mem::take(&mut self.run_up);
+        if !h264::is_keyframe(frame.data) {
+            for (log_time, data) in run_up {
+                self.write(backend, options, log_time, &data)?;
+                if self.problem.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        self.write(backend, options, frame.log_time, frame.data)
+    }
+
+    /// Remembers the frames since the last keyframe while the start of the range has not
+    /// been reached.
+    fn keep_run_up(&mut self, frame: &Frame) {
+        if h264::is_keyframe(frame.data) {
+            self.run_up.clear();
+        } else if self.run_up.is_empty() || self.run_up.len() >= MAX_RUN_UP_FRAMES {
+            // No keyframe to start from, or a stream that goes very long without one:
+            // the video will start at the first keyframe inside the range instead.
+            self.run_up.clear();
+            return;
+        }
+        self.run_up.push((frame.log_time, frame.data.to_vec()));
+    }
+
+    /// Takes one frame into the video being written.
+    fn write(
+        &mut self,
+        backend: &dyn Backend,
+        options: &Options,
+        log_time: u64,
+        data: &[u8],
+    ) -> Result<()> {
         self.in_range += 1;
         if let Some(last) = self.last {
-            if frame.log_time.saturating_add(GAP_NS) < last {
+            if log_time.saturating_add(GAP_NS) < last {
                 // The recorded clock jumped back (a clock correction, or files from two
                 // sessions). The video carries on right after the previous frame, and
                 // from here its clock runs ahead of the recorded one by the jump.
                 let shift = self
                     .shift
-                    .checked_add(last - frame.log_time)
+                    .checked_add(last - log_time)
                     .and_then(|shift| shift.checked_add(self.step));
                 let Some(shift) = shift else {
                     self.problem = Some(TIMES_OUT_OF_RANGE.to_string());
@@ -381,24 +471,24 @@ impl Track {
                 };
                 self.shift = shift;
                 self.needs_keyframe = true;
-            } else if frame.log_time > last.saturating_add(GAP_NS) {
+            } else if log_time > last.saturating_add(GAP_NS) {
                 self.needs_keyframe = true;
-            } else if frame.log_time > last {
-                self.step = frame.log_time - last;
+            } else if log_time > last {
+                self.step = log_time - last;
             }
         }
-        self.last = Some(frame.log_time);
-        let Some(time) = frame.log_time.checked_add(self.shift) else {
+        self.last = Some(log_time);
+        let Some(time) = log_time.checked_add(self.shift) else {
             self.problem = Some(TIMES_OUT_OF_RANGE.to_string());
             return Ok(());
         };
 
-        let keyframe = h264::is_keyframe(frame.data);
+        let keyframe = h264::is_keyframe(data);
         if keyframe {
-            if let Some(parameter_sets) = h264::parameter_sets(frame.data) {
+            if let Some(parameter_sets) = h264::parameter_sets(data) {
                 let known = self.setup.as_ref().map(|(sets, _)| sets);
                 if known != Some(&parameter_sets) {
-                    let info = match backend.probe(frame.data) {
+                    let info = match backend.probe(data) {
                         Ok(info) if info.reorders_frames => {
                             self.problem =
                                 Some("video with reordered frames is not supported".to_string());
@@ -427,7 +517,7 @@ impl Track {
         }
 
         if let (true, Some(limit), Some(writer)) = (keyframe, options.split_bytes, &self.writer) {
-            if writer.frames() > 0 && writer.bytes() + frame.data.len() as u64 > limit {
+            if writer.frames() > 0 && writer.bytes() + data.len() as u64 > limit {
                 self.close_part()?;
             }
         }
@@ -443,12 +533,12 @@ impl Track {
                 self.parts.len() + 1
             );
             let path = options.out_dir.join(name);
-            self.writer = Some(backend.create(&path, parameter_sets, info, frame.log_time)?);
+            self.writer = Some(backend.create(&path, parameter_sets, info, log_time)?);
             self.current = Some(Part {
                 path,
-                first: frame.log_time,
-                earliest: frame.log_time,
-                latest: frame.log_time,
+                first: log_time,
+                earliest: log_time,
+                latest: log_time,
                 frames: 0,
                 published: false,
             });
@@ -456,13 +546,13 @@ impl Track {
         self.writer
             .as_mut()
             .expect("writer was just opened")
-            .write(time, frame.data, keyframe)?;
+            .write(time, data, keyframe)?;
         let part = self
             .current
             .as_mut()
             .expect("a part is open while a writer is");
-        part.earliest = part.earliest.min(frame.log_time);
-        part.latest = part.latest.max(frame.log_time);
+        part.earliest = part.earliest.min(log_time);
+        part.latest = part.latest.max(log_time);
         part.frames += 1;
         Ok(())
     }
@@ -658,6 +748,7 @@ fn convert_with(
     let Scan {
         recordings: files,
         skipped,
+        ..
     } = require_recordings(scan_recordings(inputs)?)?;
     std::fs::create_dir_all(&options.out_dir)
         .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
@@ -1235,6 +1326,26 @@ mod tests {
     }
 
     #[test]
+    fn a_range_that_starts_between_keyframes_begins_at_the_keyframe_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_recording(dir.path(), "a.mcap", &burst("front_video", T0, 12, 1));
+        let recorder = Recorder::default();
+        let options = Options {
+            // Frame 5 builds on frame 4, the keyframe before it.
+            start: Some(T0 + 5 * FRAME),
+            end: Some(T0 + 7 * FRAME),
+            ..options(&dir.path().join("out"))
+        };
+        let summary = run(&recorder, &[input], &options).unwrap();
+        let videos = recorder.videos.borrow();
+        assert_eq!(
+            times(&videos[0]),
+            (4..8).map(|i| T0 + i * FRAME).collect::<Vec<_>>()
+        );
+        assert_eq!(summary.rows[0].status, "OK", "nothing was left out");
+    }
+
+    #[test]
     fn a_video_is_split_before_it_passes_the_size_limit() {
         let dir = tempfile::tempdir().unwrap();
         let input = write_recording(dir.path(), "a.mcap", &burst("front_video", T0, 9, 1));
@@ -1503,5 +1614,49 @@ mod tests {
             [PathBuf::from("link.mcap"), PathBuf::from("ok/a.mcap")]
         );
         assert!(scan.skipped.is_empty());
+    }
+
+    #[test]
+    fn videos_are_listed_only_for_the_viewer_and_only_where_no_recordings_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for sub in ["with_recordings/mp4", "only_videos", "named"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for name in [
+            "with_recordings/a.mcap",
+            "with_recordings/mp4/a.mp4",
+            "only_videos/b.MP4",
+            "named/c.mp4",
+        ] {
+            std::fs::write(root.join(name), b"").unwrap();
+        }
+        let relative = |paths: &[PathBuf]| -> Vec<String> {
+            paths
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect()
+        };
+        let both = [root.join("with_recordings"), root.join("only_videos")];
+        let scan = scan_media(&both).unwrap();
+        assert_eq!(relative(&scan.recordings), ["with_recordings/a.mcap"]);
+        assert_eq!(relative(&scan.videos), ["only_videos/b.MP4"]);
+        // The converter's list does not change.
+        let scan = scan_recordings(&both).unwrap();
+        assert_eq!(relative(&scan.recordings), ["with_recordings/a.mcap"]);
+        assert!(scan.videos.is_empty());
+        // A video named directly is always opened, even beside recordings.
+        let direct = [
+            root.join("with_recordings/a.mcap"),
+            root.join("with_recordings/mp4/a.mp4"),
+        ];
+        let scan = scan_media(&direct).unwrap();
+        assert_eq!(relative(&scan.videos), ["with_recordings/mp4/a.mp4"]);
+        assert!(require_media(scan_media(&[root.join("named")]).unwrap()).is_ok());
     }
 }

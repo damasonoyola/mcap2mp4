@@ -75,6 +75,7 @@
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 4.5a1.5 1.5 0 0 1 1.5-1.5h2.6l1.4 1.5h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
       <span id="out-dir-name"></span>
     </button>
+    <button id="out-dir-default" class="button quiet" hidden>Use Default</button>
     <button id="open-options" class="button">Options…</button>
     <span id="options-note" class="caption"></span>
   </div>
@@ -96,10 +97,18 @@
     <svg id="pause-icon" viewBox="0 0 16 16" aria-hidden="true" hidden><path class="solid" d="M4 3h3v10H4zM9 3h3v10H9z"/></svg>
   </button>
   <span id="clock" class="clock"></span>
-  <input id="timeline" type="range" min="0" max="1" step="any" value="0" aria-label="Moment shown">
+  <div class="timeline">
+    <input id="timeline" type="range" min="0" max="1" step="any" value="0" aria-label="Moment shown">
+    <div id="clip-range" class="clip-range" hidden></div>
+  </div>
   <span id="clock-end" class="caption"></span>
   <select id="speed" class="button" aria-label="Playback speed"></select>
   <button id="save-picture" class="button">Save Picture</button>
+  <span class="clip-buttons">
+    <button id="clip-start" class="button" title="Start the clip at the moment shown">Set Start</button>
+    <button id="clip-end" class="button" title="End the clip at the moment shown">Set End</button>
+    <button id="save-clip" class="button" disabled>Save Clip</button>
+  </span>
 </footer>
 
 <div id="saved-note" class="saved-note" hidden>
@@ -129,6 +138,27 @@
       <label>To <input type="text" id="end" spellcheck="false" autocomplete="off"></label>
       <p id="range-problem" class="problem-text" hidden></p>
     </div>
+    <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="settings" class="sheet">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <h3>Where videos are saved</h3>
+    <label class="option">
+      <input type="radio" name="save" id="save-beside">
+      <span><strong>Beside the recordings</strong><small>In an mp4 folder next to the first recording.</small></span>
+    </label>
+    <label class="option">
+      <input type="radio" name="save" id="save-place">
+      <span><strong>In one place</strong><small>Each set of recordings gets its own folder there, named by date. Pictures and clips go inside it.</small></span>
+    </label>
+    <div class="place-row">
+      <span id="save-location" class="caption"></span>
+      <button type="button" id="choose-location" class="button">Choose…</button>
+    </div>
+    <p id="settings-problem" class="problem-text" hidden></p>
     <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
   </form>
 </dialog>

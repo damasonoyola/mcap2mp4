@@ -5,3 +5,5 @@ target/
 __pycache__/
 # Written by the Tauri build.
 /gen
+# FFmpeg's DLLs, copied here by the packaging workflow for the Windows installer.
+/ffmpeg-dlls

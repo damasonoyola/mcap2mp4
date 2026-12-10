@@ -356,7 +356,11 @@ main.viewing { padding: var(--toolbar-height) 0 var(--footer-height); overflow: 
 
 .transport { justify-content: flex-start; gap: 12px; }
 .clock { min-width: 8ch; font-weight: 500; }
-#timeline { flex: 1; min-width: 0; accent-color: var(--accent); }
+.timeline { flex: 1; min-width: 60px; position: relative; display: flex; align-items: center; }
+#timeline { width: 100%; margin: 0; accent-color: var(--accent); }
+/* The part marked for a clip, drawn under the timeline. */
+.clip-range { position: absolute; bottom: -7px; height: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+.clip-buttons { display: flex; gap: 4px; padding-left: 8px; border-left: 1px solid var(--line); }
 .button svg .solid { fill: currentColor; stroke: none; }
 select.button { -webkit-appearance: none; appearance: none; text-align: center; }
 
@@ -425,7 +429,9 @@ select.button { -webkit-appearance: none; appearance: none; text-align: center; 
 
 .option { display: flex; gap: 10px; padding: 8px 0; align-items: flex-start; }
 .option + .option { border-top: 1px solid var(--line); }
-.option input[type="checkbox"] { margin: 2px 0 0; accent-color: var(--accent); }
+.option input[type="checkbox"], .option input[type="radio"] { margin: 2px 0 0; accent-color: var(--accent); }
+.place-row { display: flex; align-items: center; gap: 10px; padding: 2px 0 6px 26px; }
+.place-row .caption { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; -webkit-user-select: text; user-select: text; }
 .option strong { display: block; font-weight: 500; }
 .option small { display: block; color: var(--text-2); font-size: 12px; margin-top: 1px; }
 

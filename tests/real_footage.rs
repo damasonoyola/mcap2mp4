@@ -12,6 +12,7 @@ use ffmpeg_next as ff;
 use foxglove_protos::foxglove::CompressedVideo::CompressedVideo;
 use mcap::records::MessageHeader;
 use mcap2mp4::convert::{self, Options};
+use mcap2mp4::library::Library;
 use mcap2mp4::mp4in::read_mp4;
 use mcap2mp4::mp4out::{self, Mp4Writer};
 use mcap2mp4::{h264, reader};
@@ -301,4 +302,88 @@ fn mp4_reads_back_what_was_written() {
     assert_eq!(info.frames, source.len() as u64);
     assert_eq!(info.start, Some(start / 1_000_000_000 * 1_000_000_000));
     println!("{read} frames read back, start {:?}", info.start);
+}
+
+#[test]
+#[ignore = "needs MCAP2MP4_SAMPLE"]
+fn an_mp4_opens_as_a_camera_with_the_frames_it_was_written_from() {
+    let sample = std::env::var("MCAP2MP4_SAMPLE").expect("set MCAP2MP4_SAMPLE to a recording");
+    let source = sample_frames();
+    // One tick of the file's clock is the most a time can be off, beyond the whole-second start.
+    let times: Vec<u64> = (0..source.len() as u64)
+        .map(|n| 1_700_000_000_123_456_789 + n * FRAME_GAP_NS)
+        .collect();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("front_left.mp4");
+    let mut writer = Mp4Writer::create(
+        &path,
+        &h264::parameter_sets(&source[0]).unwrap(),
+        &mp4out::probe(&source[0]).unwrap(),
+        times[0],
+    )
+    .unwrap();
+    for (time, data) in times.iter().zip(&source) {
+        writer.write(*time, data, h264::is_keyframe(data)).unwrap();
+    }
+    writer.finish(FRAME_GAP_NS).unwrap();
+
+    // The position FFmpeg reports is where the sample's bytes start: the file holds
+    // exactly the packet's data there.
+    let file = std::fs::read(&path).unwrap();
+    let mut input = ff::format::input(&path).unwrap();
+    let mut packets = 0;
+    for (_, packet) in input.packets() {
+        let at = packet.position() as usize;
+        assert_eq!(&file[at..at + packet.size()], packet.data().unwrap());
+        packets += 1;
+    }
+    assert_eq!(packets, source.len());
+
+    let open = |inputs: &[PathBuf]| {
+        Library::open(inputs, &mut |_, _| {}, &AtomicBool::new(false)).unwrap()
+    };
+    let library = open(std::slice::from_ref(&path));
+    assert!(library.problems.is_empty(), "{:?}", library.problems);
+    assert_eq!(library.cameras.len(), 1);
+    let camera = &library.cameras[0];
+    assert_eq!(camera.label, "front_left");
+    assert!(camera.is_video);
+    assert!(camera.codec.is_some() && camera.first_picture == Some(0));
+    assert_eq!(camera.frames.len(), source.len());
+
+    let is_parameter_set = |unit: &[u8]| matches!(unit[0] & 0x1f, 7 | 8);
+    let start = times[0] / 1_000_000_000 * 1_000_000_000;
+    for (n, data) in source.iter().enumerate() {
+        let frame = library.frame(0, n).unwrap();
+        let wanted: Vec<&[u8]> = h264::nal_units(data).collect();
+        let got: Vec<&[u8]> = h264::nal_units(&frame).collect();
+        // A keyframe may have gained the stream's SPS and PPS in front.
+        let skip = if got.len() > wanted.len() {
+            got.iter().take_while(|u| is_parameter_set(u)).count()
+        } else {
+            0
+        };
+        let got = &got[skip..];
+        assert_eq!(got, &wanted[..], "frame {n} differs");
+        assert_eq!(
+            camera.frames[n].keyframe,
+            h264::is_keyframe(data),
+            "frame {n}"
+        );
+        let want = start + (times[n] - times[0]);
+        assert!(
+            camera.frames[n].time.abs_diff(want) <= 1_000_000_000 / 90_000 + 1,
+            "frame {n} is at {}, wanted {want}",
+            camera.frames[n].time
+        );
+        assert!(n == 0 || camera.frames[n].time > camera.frames[n - 1].time);
+    }
+    assert!(library.frame(0, source.len()).is_none());
+
+    // The recording and the video made from it are two cameras, not one.
+    let both = open(&[PathBuf::from(&sample), path]);
+    assert_eq!((both.recordings, both.videos), (1, 1));
+    assert_eq!(both.cameras.len(), 2);
+    assert_eq!(both.cameras.iter().filter(|c| c.is_video).count(), 1);
 }

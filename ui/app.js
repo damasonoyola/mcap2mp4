@@ -22,7 +22,8 @@ const state = {
   readingCount: null,   // [done, total] while reading
   scan: null,           // what the recordings hold
   scanError: null,
-  outDir: null,         // chosen folder; null means the default
+  clip: { start: null, end: null, saving: false },   // the part marked in the viewer
+  out: { path: '', chosen: false },   // where this set's videos go; chosen = picked for this set
   options: { join: true, split: false, splitGb: 1, range: false, start: '', end: '' },
   rangeDefault: { start: '', end: '' },  // what the range fields were last filled with
   thumbs: new Map(),    // camera number -> its drawn thumbnail
@@ -104,7 +105,18 @@ function rangeProblem() {
 // How many videos the current choices will make.
 function videoCount() {
   if (!state.scan) return 0;
-  return state.options.join ? state.scan.cameras.length : state.scan.cameras.reduce((n, c) => n + c.files, 0);
+  const recordings = state.scan.cameras.filter(c => c.kind === 'recording');
+  return state.options.join ? recordings.length : recordings.reduce((n, c) => n + c.files, 0);
+}
+
+// "53 recordings", "2 videos", or "53 recordings and 2 videos": what was opened.
+function opened(scan) {
+  const videos = scan.cameras.filter(camera => camera.kind === 'video').length;
+  const recordings = scan.recordings - videos;
+  const parts = [];
+  if (recordings) parts.push(plural(recordings, 'recording', 'recordings'));
+  if (videos) parts.push(plural(videos, 'video', 'videos'));
+  return parts.join(' and ');
 }
 
 // Reading recordings
@@ -153,6 +165,8 @@ async function read() {
     }
   }
   state.reading = false;
+  if (changed) state.out = await invoke('out_dir');
+  if (changed) state.clip = { start: null, end: null, saving: false };
   if (changed) await Viewer.open(state.scan);
   else if (!state.scan) Viewer.close();
   Viewer.setActive(state.tab === 'view' && Boolean(state.scan));
@@ -161,7 +175,8 @@ async function read() {
 }
 
 function clear() {
-  Object.assign(state, { inputs: [], queued: [], notices: [], scan: null, scanError: null, outDir: null, result: null, failure: null, log: [], thumbs: new Map() });
+  invoke('use_default_out_dir');
+  Object.assign(state, { inputs: [], queued: [], notices: [], scan: null, scanError: null, result: null, failure: null, log: [], thumbs: new Map() });
   state.options.start = state.options.end = '';
   state.rangeDefault = { start: '', end: '' };
   Viewer.close();
@@ -242,7 +257,6 @@ async function convert() {
     state.result = await invoke('convert_recordings', {
       request: {
         inputs: state.inputs,
-        outDir: state.outDir,
         join,
         splitGb: split ? Number(splitGb) : null,
         start: range ? start : null,
@@ -273,10 +287,13 @@ function renderCamera(camera, index) {
   if (state.thumbs.has(index)) thumb.replaceChildren(state.thumbs.get(index));
   const text = el('div', 'camera-text');
   text.append(el('div', 'camera-name', camera.label));
-  text.append(el('div', 'camera-when', `${plural(camera.files, 'recording', 'recordings')}, ${clock(camera.first)} to ${clock(camera.last)}`));
+  const source = camera.kind === 'video' ? 'Video' : plural(camera.files, 'recording', 'recordings');
+  text.append(el('div', 'camera-when', `${source}, ${clock(camera.first)} to ${clock(camera.last)}`));
 
-  const videos = state.result ? state.result.videos.filter(v => v.camera === camera.label) : [];
-  if (videos.length) {
+  const videos = state.result && camera.kind !== 'video' ? state.result.videos.filter(v => v.camera === camera.label) : [];
+  if (camera.kind === 'video') {
+    text.append(el('div', 'camera-state saved', 'Already a video'));
+  } else if (videos.length) {
     const line = el('div', 'camera-state saved');
     const name = videos.length === 1 ? videos[0].fileName : `${videos.length} videos`;
     line.append(el('span', 'tick', '✓'), el('span', 'file', `Saved as ${name}`));
@@ -305,9 +322,10 @@ function renderFooter() {
   $('footer').hidden = !scan || state.tab !== 'convert';
   if (!scan) return;
 
-  $('out-dir-name').textContent = folderName(state.outDir || scan.defaultOutDir);
-  $('out-dir').title = state.outDir || scan.defaultOutDir;
-  for (const id of ['out-dir', 'open-options']) $(id).disabled = Boolean(job);
+  $('out-dir-name').textContent = folderName(state.out.path);
+  $('out-dir').title = state.out.path;
+  $('out-dir-default').hidden = !state.out.chosen;
+  for (const id of ['out-dir', 'out-dir-default', 'open-options']) $(id).disabled = Boolean(job);
 
   const notes = [];
   if (!state.options.join) notes.push('one video per file');
@@ -345,7 +363,7 @@ function renderFooter() {
   $('convert').hidden = Boolean(job);
   $('convert').classList.toggle('primary', !saved);
   $('convert').textContent = saved ? 'Convert Again' : `Convert ${plural(videoCount(), 'Video', 'Videos')}`;
-  $('convert').disabled = !scan.cameras.length || scan.stopped || state.reading || Boolean(rangeProblem());
+  $('convert').disabled = !videoCount() || scan.stopped || state.reading || Boolean(rangeProblem());
 }
 
 function render() {
@@ -369,7 +387,7 @@ function render() {
   const emptyText = $('empty').querySelector('p');
   emptyText.textContent = state.scanError
     ? `That could not be used: ${state.scanError}.`
-    : 'Drop a folder of .mcap recordings, or single files. Each camera becomes one video.';
+    : 'Drop a folder of .mcap recordings or .mp4 videos, or single files. Each recorded camera becomes one video.';
 
   if (scan) {
     $('headline').textContent = scan.cameras.length
@@ -378,7 +396,7 @@ function render() {
     $('subline').textContent = scan.stopped
       ? 'Reading was stopped, so some recordings are missing from this list. Choose Remove All and add them again to convert.'
       : scan.cameras.length
-        ? `${plural(scan.recordings, 'recording', 'recordings')}. ${when(scan.first, scan.last)} UTC`
+        ? `${opened(scan)}. ${when(scan.first, scan.last)} UTC`
         : `${plural(scan.recordings, 'recording was', 'recordings were')} read.`;
     $('clear').disabled = Boolean(state.job);
     $('cameras').replaceChildren(...scan.cameras.map(renderCamera));
@@ -414,11 +432,75 @@ function renderTransport() {
   const { solo, cameras, showing } = Viewer.state;
   $('save-picture').textContent = cameras > 1 && solo === null ? 'Save All Pictures' : 'Save Picture';
   $('save-picture').disabled = showing === 0;
+  renderClip();
 }
 
 function timelineMoment() {
   const { startMs, endMs } = Viewer.state;
   return startMs + Number($('timeline').value) * (endMs - startMs);
+}
+
+// Marking a part of the recordings and saving it as videos, one per camera.
+
+function renderClip() {
+  const { start, end, saving } = state.clip;
+  const { startMs, endMs } = Viewer.state;
+  $('clip-start').textContent = start === null ? 'Set Start' : `Start ${utcClock(start)}`;
+  $('clip-end').textContent = end === null ? 'Set End' : `End ${utcClock(end)}`;
+  // Clips are cut from recordings; with only videos open there is nothing to cut from.
+  const recordings = Boolean(state.scan) && state.scan.cameras.some(camera => camera.kind !== 'video');
+  document.querySelector('.clip-buttons').hidden = !recordings;
+  $('save-clip').disabled = saving || start === null || end === null;
+  $('save-clip').textContent = saving ? 'Saving…' : 'Save Clip';
+  const bar = $('clip-range');
+  bar.hidden = start === null || end === null || endMs <= startMs;
+  if (!bar.hidden) {
+    bar.style.left = `${(100 * (start - startMs)) / (endMs - startMs)}%`;
+    bar.style.width = `${(100 * (end - start)) / (endMs - startMs)}%`;
+  }
+}
+
+// A start at or after the end (or an end at or before the start) clears the other mark,
+// so the two always describe a real stretch of time.
+function markClip(which) {
+  const now = Viewer.state.nowMs;
+  const clip = state.clip;
+  if (which === 'start') {
+    clip.start = now;
+    if (clip.end !== null && clip.end <= now) clip.end = null;
+  } else {
+    clip.end = now;
+    if (clip.start !== null && clip.start >= now) clip.start = null;
+  }
+  renderClip();
+}
+
+async function saveClip() {
+  const clip = state.clip;
+  if (clip.saving || clip.start === null || clip.end === null) return;
+  clip.saving = true;
+  renderClip();
+  try {
+    const result = await invoke('save_clip', { startMs: clip.start, endMs: clip.end });
+    const saved = result.videos.length;
+    const text = saved ? `${plural(saved, 'clip', 'clips')} saved` : `No clip was saved: ${result.problems[0] || 'no video in that part'}`;
+    showNote(text, saved ? result.videos[0].path : null);
+  } catch (problem) {
+    showNote(`The clip could not be saved: ${problem}`, null);
+  }
+  clip.saving = false;
+  renderClip();
+}
+
+// A short confirmation above the bottom bar, with a way to see the file when there is one.
+function showNote(text, path) {
+  $('saved-text').textContent = text;
+  $('saved-show').hidden = !path;
+  $('saved-show').textContent = `Show in ${fileBrowser}`;
+  $('saved-show').onclick = () => invoke('reveal', { path });
+  $('saved-note').hidden = false;
+  clearTimeout(savedNoteTimer);
+  savedNoteTimer = setTimeout(() => { $('saved-note').hidden = true; }, 6000);
 }
 
 // Saves what the cameras on screen are showing as PNG files, in a "pictures" folder
@@ -429,19 +511,13 @@ let savedNoteTimer = 0;
 async function savePictures(camera) {
   const pictures = await Viewer.pictures(camera);
   if (!pictures.length) return [];
-  const folder = state.outDir || state.scan.defaultOutDir;
   const paths = [];
   for (const picture of pictures) {
     paths.push(await invoke('save_picture', picture.png, {
-      headers: { camera: String(picture.camera), time: String(Math.round(picture.timeMs)), folder: encodeURIComponent(folder) },
+      headers: { camera: String(picture.camera), time: String(Math.round(picture.timeMs)) },
     }));
   }
-  $('saved-text').textContent = `${plural(paths.length, 'picture', 'pictures')} saved`;
-  $('saved-show').textContent = `Show in ${fileBrowser}`;
-  $('saved-show').onclick = () => invoke('reveal', { path: paths[0] });
-  $('saved-note').hidden = false;
-  clearTimeout(savedNoteTimer);
-  savedNoteTimer = setTimeout(() => { $('saved-note').hidden = true; }, 6000);
+  showNote(`${plural(paths.length, 'picture', 'pictures')} saved`, paths[0]);
   return paths;
 }
 
@@ -452,18 +528,51 @@ async function choose(directory) {
     options: {
       directory,
       multiple: true,
-      title: directory ? 'Choose folders of recordings' : 'Choose recordings',
-      filters: directory ? [] : [{ name: 'Recordings', extensions: ['mcap'] }],
+      title: directory ? 'Choose folders of recordings or videos' : 'Choose recordings or videos',
+      filters: directory ? [] : [{ name: 'Recordings and videos', extensions: ['mcap', 'mp4'] }],
     },
   });
   if (picked) addInputs([].concat(picked).map(p => (typeof p === 'string' ? p : p.path)));
 }
 
+// The program picks and remembers folders; the page only shows where things will go.
 async function chooseOutDir() {
-  const picked = await invoke('plugin:dialog|open', { options: { directory: true, multiple: false, title: 'Save videos to' } });
-  if (picked) {
-    state.outDir = typeof picked === 'string' ? picked : picked.path;
-    renderFooter();
+  const out = await invoke('choose_out_dir');
+  if (out) setOut(out);
+}
+
+function setOut(out) {
+  state.out = out;
+  // A different folder means the last result no longer says where the videos are.
+  state.result = null;
+  state.failure = null;
+  render();
+}
+
+// Settings: where everything is saved from now on.
+
+async function openSettings() {
+  showSettings(await invoke('settings'));
+  $('settings').showModal();
+}
+
+function showSettings(settings) {
+  const place = settings.saveLocation;
+  $('save-beside').checked = !place;
+  $('save-place').checked = Boolean(place);
+  $('save-location').textContent = place || 'No folder chosen yet';
+  $('settings-problem').hidden = true;
+}
+
+async function changeSaveLocation(command) {
+  try {
+    const settings = await invoke(command);
+    // Null means the folder dialog was closed without choosing; show what is still set.
+    showSettings(settings || await invoke('settings'));
+    if (state.scan) setOut(await invoke('out_dir'));
+  } catch (problem) {
+    $('settings-problem').textContent = `That could not be saved: ${problem}.`;
+    $('settings-problem').hidden = false;
   }
 }
 
@@ -521,6 +630,9 @@ for (const speed of Viewer.SPEEDS) $('speed').add(new Option(`${speed}×`, speed
 Viewer.onChange(renderTransport);
 $('play').onclick = () => Viewer.toggle();
 $('save-picture').onclick = () => savePictures();
+$('clip-start').onclick = () => markClip('start');
+$('clip-end').onclick = () => markClip('end');
+$('save-clip').onclick = saveClip;
 Viewer.onSavePicture(camera => savePictures(camera));
 $('speed').onchange = () => Viewer.setSpeed(Number($('speed').value));
 $('timeline').oninput = () => {
@@ -548,6 +660,11 @@ document.addEventListener('keydown', event => {
 });
 $('stop-reading').onclick = () => invoke('cancel');
 $('out-dir').onclick = chooseOutDir;
+$('out-dir-default').onclick = async () => setOut(await invoke('use_default_out_dir'));
+$('save-beside').onchange = () => changeSaveLocation('clear_save_location');
+$('save-place').onchange = () => changeSaveLocation('choose_save_location');
+$('choose-location').onclick = () => changeSaveLocation('choose_save_location');
+listen('open-settings', openSettings);
 $('open-options').onclick = openOptions;
 $('options').addEventListener('input', syncOptions);
 $('about').onclick = openAbout;
@@ -591,6 +708,13 @@ invoke('start').then(async start => {
     Viewer.play();
     await wait(5000);
     await check('playing');
+    // Mark three seconds and save them as a clip.
+    Viewer.pause();
+    state.clip.start = Viewer.state.nowMs - 3200;
+    state.clip.end = Viewer.state.nowMs - 200;
+    await saveClip();
+    const settings = await invoke('settings');
+    invoke('page_error', { message: `clip check: ${$('saved-text').textContent}; out: ${JSON.stringify(state.out)}; settings: ${JSON.stringify(settings)}` });
     // Back on Convert, each camera's row should still have its thumbnail.
     setTab('convert');
     await wait(300);

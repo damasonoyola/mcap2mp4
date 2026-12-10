@@ -3,6 +3,7 @@
 
 use crate::convert::{self, Cancelled, Event, Options};
 use crate::library::Library;
+use crate::places::{Places, Settings};
 use crate::timeutil;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, Response};
-use tauri::{Emitter, State};
+use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
+use tauri::{Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 const FFMPEG_LICENSE_TEXT: &str = include_str!("../licenses/FFmpeg-LGPL-2.1.txt");
 
@@ -26,6 +29,9 @@ struct Session {
     cancel: Arc<AtomicBool>,
     /// What the page may ask to have shown in the file browser.
     revealable: Mutex<Revealable>,
+    /// Where things are saved. The page never names a folder to write to; it asks for
+    /// one to be chosen here and is told the result.
+    places: Mutex<Places>,
 }
 
 /// The page can name any path it likes, so only what this program made is shown.
@@ -35,11 +41,13 @@ struct Revealable {
     result: HashSet<PathBuf>,
     /// Pictures saved from the viewer.
     pictures: HashSet<PathBuf>,
+    /// Clips saved from the viewer.
+    clips: HashSet<PathBuf>,
 }
 
 impl Revealable {
     fn allows(&self, path: &Path) -> bool {
-        self.result.contains(path) || self.pictures.contains(path)
+        self.result.contains(path) || self.pictures.contains(path) || self.clips.contains(path)
     }
 }
 
@@ -75,6 +83,8 @@ struct CameraView {
     cut_off_files: usize,
     /// Codec description for decoding the thumbnail frame, when there is one.
     codec: Option<String>,
+    /// `recording` (converted to a video) or `video` (an MP4 that is already one).
+    kind: &'static str,
 }
 
 #[derive(Serialize)]
@@ -99,7 +109,6 @@ struct ScanView {
 #[serde(rename_all = "camelCase")]
 struct ConvertRequest {
     inputs: Vec<String>,
-    out_dir: Option<String>,
     join: bool,
     split_gb: Option<f64>,
     start: Option<String>,
@@ -203,16 +212,25 @@ fn scan_recordings(
                 format: camera.format.clone(),
                 cut_off_files: camera.cut_off_files,
                 codec: camera.codec.clone(),
+                kind: if camera.is_video {
+                    "video"
+                } else {
+                    "recording"
+                },
             }
         })
         .collect();
     let first = library.cameras.iter().map(|c| c.span().0).min();
     let last = library.cameras.iter().map(|c| c.span().1).max();
     let view = ScanView {
-        recordings: library.recordings,
+        recordings: library.recordings + library.videos,
         cameras,
         problems: library.problems.clone(),
-        default_out_dir: text(&convert::default_out_dir(&inputs)),
+        default_out_dir: {
+            let mut places = session.places.lock().unwrap();
+            places.opened(&inputs, first);
+            text(&places.out_dir())
+        },
         first: first.map(timeutil::display).unwrap_or_default(),
         last: last.map(timeutil::display).unwrap_or_default(),
         first_ms: first.unwrap_or(0) as f64 / 1e6,
@@ -232,7 +250,9 @@ fn library(session: &Session) -> Option<Arc<Library>> {
 fn keyframe(session: State<Session>, camera: usize) -> Response {
     let picture = library(&session).and_then(|library| {
         let index = library.cameras.get(camera)?.first_picture?;
-        library.frame(camera, index).map(<[u8]>::to_vec)
+        library
+            .frame(camera, index)
+            .map(std::borrow::Cow::into_owned)
     });
     Response::new(picture.unwrap_or_default())
 }
@@ -263,7 +283,7 @@ fn camera_frames(session: State<Session>, camera: usize, from: usize, count: usi
                 break;
             };
             out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            out.extend_from_slice(frame);
+            out.extend_from_slice(&frame);
             sent += 1;
         }
     }
@@ -277,7 +297,7 @@ fn convert_recordings(
     request: ConvertRequest,
     on_event: Channel<JobEvent>,
 ) -> Result<JobResult, String> {
-    let inputs = paths(&request.inputs);
+    let inputs = convert::without_videos(&paths(&request.inputs));
     let time = |text: &Option<String>| -> Result<Option<u64>, String> {
         match text.as_deref().map(str::trim) {
             None | Some("") => Ok(None),
@@ -293,10 +313,7 @@ fn convert_recordings(
         }
     }
     let options = Options {
-        out_dir: request
-            .out_dir
-            .map(PathBuf::from)
-            .unwrap_or_else(|| convert::default_out_dir(&inputs)),
+        out_dir: session.places.lock().unwrap().out_dir(),
         join: request.join,
         start,
         end: end.map(end_of_second),
@@ -320,38 +337,12 @@ fn convert_recordings(
     let out_dir = text(&options.out_dir);
     match convert::convert(&inputs, &options, &mut report, &session.cancel) {
         Ok(summary) => {
-            let (written, failed): (Vec<_>, Vec<_>) = summary
-                .rows
-                .into_iter()
-                .partition(|row| !row.file_name.is_empty());
-            let videos: Vec<VideoView> = written
-                .into_iter()
-                .map(|row| {
-                    let path = options.out_dir.join(&row.file_name);
-                    VideoView {
-                        bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                        path: text(&path),
-                        camera: row.camera,
-                        file_name: row.file_name,
-                        status: row.status,
-                    }
-                })
-                .collect();
+            let (videos, problems) = videos_and_problems(summary.rows, &options.out_dir);
             {
                 let mut revealable = session.revealable.lock().unwrap();
                 revealable.result = videos.iter().map(|v| PathBuf::from(&v.path)).collect();
                 revealable.result.insert(options.out_dir.clone());
             }
-            let problems = failed
-                .into_iter()
-                .map(|row| {
-                    if row.camera.is_empty() {
-                        row.status
-                    } else {
-                        format!("{}: {}", row.camera, row.status)
-                    }
-                })
-                .collect();
             Ok(JobResult {
                 cancelled: false,
                 out_dir,
@@ -369,9 +360,81 @@ fn convert_recordings(
     }
 }
 
+/// Splits a conversion's rows into the videos written and what went wrong, as the page
+/// shows them.
+fn videos_and_problems(rows: Vec<convert::Row>, out_dir: &Path) -> (Vec<VideoView>, Vec<String>) {
+    let (written, failed): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|row| !row.file_name.is_empty());
+    let videos = written
+        .into_iter()
+        .map(|row| {
+            let path = out_dir.join(&row.file_name);
+            VideoView {
+                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                path: text(&path),
+                camera: row.camera,
+                file_name: row.file_name,
+                status: row.status,
+            }
+        })
+        .collect();
+    let problems = failed
+        .into_iter()
+        .map(|row| {
+            if row.camera.is_empty() {
+                row.status
+            } else {
+                format!("{}: {}", row.camera, row.status)
+            }
+        })
+        .collect();
+    (videos, problems)
+}
+
+/// Saves the part of the open recordings between two moments (milliseconds since 1970
+/// UTC) as videos, one per camera, in a `clips` folder inside the videos' folder. Each
+/// clip begins at the keyframe at or just before the start, so nothing is re-encoded.
+#[tauri::command(async)]
+fn save_clip(session: State<Session>, start_ms: f64, end_ms: f64) -> Result<JobResult, String> {
+    if !(start_ms >= 0.0 && end_ms > start_ms) {
+        return Err("the end of the clip must be after its start".into());
+    }
+    let (inputs, out_dir) = {
+        let places = session.places.lock().unwrap();
+        // Videos that are open are already videos; clips are cut from the recordings.
+        (
+            convert::without_videos(places.inputs()),
+            places.out_dir().join("clips"),
+        )
+    };
+    let options = Options {
+        out_dir,
+        join: true,
+        start: Some((start_ms * 1e6) as u64),
+        end: Some((end_ms * 1e6) as u64),
+        split_bytes: None,
+    };
+    session.cancel.store(false, Ordering::Relaxed);
+    let summary = convert::convert(&inputs, &options, &mut |_| {}, &session.cancel)
+        .map_err(|e| format!("{e:#}"))?;
+    let (videos, problems) = videos_and_problems(summary.rows, &options.out_dir);
+    session
+        .revealable
+        .lock()
+        .unwrap()
+        .clips
+        .extend(videos.iter().map(|v| PathBuf::from(&v.path)));
+    Ok(JobResult {
+        cancelled: false,
+        out_dir: text(&options.out_dir),
+        videos,
+        problems,
+    })
+}
+
 /// Saves a picture taken in the viewer. The body is the PNG; the headers say which camera
-/// it shows, the moment (milliseconds since 1970 UTC) and the videos' folder. Returns the
-/// file's path.
+/// it shows and the moment (milliseconds since 1970 UTC). It goes in a `pictures` folder
+/// inside the videos' folder. Returns the file's path.
 #[tauri::command]
 fn save_picture(
     session: State<Session>,
@@ -393,11 +456,10 @@ fn save_picture(
     let millis: u64 = header("time")
         .parse()
         .map_err(|_| "which moment?".to_string())?;
-    let folder = percent_decode(header("folder")).ok_or("which folder?")?;
     let label = library(&session)
         .and_then(|library| library.cameras.get(camera).map(|c| c.label.clone()))
         .ok_or("that camera is no longer open")?;
-    let folder = Path::new(&folder).join("pictures");
+    let folder = session.places.lock().unwrap().out_dir().join("pictures");
     std::fs::create_dir_all(&folder)
         .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
     // The time is in the name to the millisecond, so pictures of different moments never
@@ -419,22 +481,109 @@ fn save_picture(
     Ok(text(&path))
 }
 
-/// Undoes `encodeURIComponent`, which the page uses because a header cannot carry every
-/// character a folder name can.
-fn percent_decode(text: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut rest = text.as_bytes();
-    while let [first, tail @ ..] = rest {
-        if *first == b'%' {
-            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            rest = &tail[2..];
-        } else {
-            bytes.push(*first);
-            rest = tail;
-        }
+/// Where the open recordings' videos will be saved, and whether that folder was picked
+/// for this set alone.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutDirView {
+    path: String,
+    chosen: bool,
+}
+
+fn out_dir_view(places: &Places) -> OutDirView {
+    OutDirView {
+        path: text(&places.out_dir()),
+        chosen: places.chosen(),
     }
-    String::from_utf8(bytes).ok()
+}
+
+#[tauri::command]
+fn out_dir(session: State<Session>) -> OutDirView {
+    out_dir_view(&session.places.lock().unwrap())
+}
+
+/// Lets the person pick a folder for this set of recordings. None if they cancel.
+#[tauri::command(async)]
+fn choose_out_dir(app: tauri::AppHandle, session: State<Session>) -> Option<OutDirView> {
+    let folder = pick_folder(&app, "Save videos to")?;
+    let mut places = session.places.lock().unwrap();
+    places.choose(folder);
+    Some(out_dir_view(&places))
+}
+
+#[tauri::command]
+fn use_default_out_dir(session: State<Session>) -> OutDirView {
+    let mut places = session.places.lock().unwrap();
+    places.use_default();
+    out_dir_view(&places)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsView {
+    /// The one place everything is saved under; none means beside the recordings.
+    save_location: Option<String>,
+}
+
+fn settings_view(settings: &Settings) -> SettingsView {
+    SettingsView {
+        save_location: settings.save_location.as_deref().map(text),
+    }
+}
+
+#[tauri::command]
+fn settings(session: State<Session>) -> SettingsView {
+    settings_view(&session.places.lock().unwrap().settings)
+}
+
+/// Lets the person pick the one place everything is saved under, and remembers it. None
+/// if they cancel.
+#[tauri::command(async)]
+fn choose_save_location(
+    app: tauri::AppHandle,
+    session: State<Session>,
+) -> Result<Option<SettingsView>, String> {
+    let Some(folder) = pick_folder(&app, "Save everything in") else {
+        return Ok(None);
+    };
+    change_settings(&app, &session, |settings| {
+        settings.save_location = Some(folder)
+    })
+    .map(Some)
+}
+
+/// Goes back to saving beside the recordings.
+#[tauri::command]
+fn clear_save_location(
+    app: tauri::AppHandle,
+    session: State<Session>,
+) -> Result<SettingsView, String> {
+    change_settings(&app, &session, |settings| settings.save_location = None)
+}
+
+fn change_settings(
+    app: &tauri::AppHandle,
+    session: &Session,
+    change: impl FnOnce(&mut Settings),
+) -> Result<SettingsView, String> {
+    let mut places = session.places.lock().unwrap();
+    change(&mut places.settings);
+    let file = settings_file(app).ok_or("this system has no place to keep settings")?;
+    places.settings.store(&file).map_err(|e| format!("{e:#}"))?;
+    Ok(settings_view(&places.settings))
+}
+
+fn settings_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join("settings.json"))
+}
+
+fn pick_folder(app: &tauri::AppHandle, title: &str) -> Option<PathBuf> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_folder()?
+        .into_path()
+        .ok()
 }
 
 /// Stops the scan or conversion under way.
@@ -526,6 +675,28 @@ fn page_error(message: String) {
     eprintln!("mcap2mp4 page: {message}");
 }
 
+const SETTINGS_MENU_ID: &str = "settings";
+
+/// Puts "Settings…" in the menu bar where each system keeps it: in the program's own menu
+/// on macOS, and in the first menu elsewhere.
+fn add_settings_to_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let menu = Menu::default(app)?;
+    let settings = MenuItemBuilder::with_id(SETTINGS_MENU_ID, "Settings…")
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+    if let Some(MenuItemKind::Submenu(first)) = menu.items()?.first() {
+        let separator = PredefinedMenuItem::separator(app)?;
+        if cfg!(target_os = "macos") {
+            // The program's menu opens with "About"; Settings goes right under it.
+            first.insert_items(&[&separator, &settings], 1)?;
+        } else {
+            first.insert_items(&[&settings, &separator], 0)?;
+        }
+    }
+    app.set_menu(menu)?;
+    Ok(())
+}
+
 /// Opens the window with `inputs` already listed and returns when it is closed.
 pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
     tauri::Builder::default()
@@ -533,6 +704,20 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
         .manage(Session {
             initial: inputs,
             ..Session::default()
+        })
+        .setup(|app| {
+            let handle = app.handle();
+            if let Some(file) = settings_file(handle) {
+                app.state::<Session>().places.lock().unwrap().settings = Settings::load(&file);
+            }
+            add_settings_to_menu(handle)?;
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == SETTINGS_MENU_ID {
+                // The page shows the sheet; it may be closing, then there is nobody to tell.
+                let _ = app.emit("open-settings", ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             start,
@@ -542,6 +727,13 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
             camera_frames,
             convert_recordings,
             save_picture,
+            save_clip,
+            out_dir,
+            choose_out_dir,
+            use_default_out_dir,
+            settings,
+            choose_save_location,
+            clear_save_location,
             cancel,
             reveal,
             about,
@@ -554,17 +746,6 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn folder_names_survive_the_trip_through_a_header() {
-        assert_eq!(
-            percent_decode("%2FUsers%2Fa%20b%2Frec%20on%20fire%2F%C3%A9").as_deref(),
-            Some("/Users/a b/rec on fire/é")
-        );
-        assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
-        assert_eq!(percent_decode("cut%2"), None);
-        assert_eq!(percent_decode("%zz"), None);
-    }
 
     #[test]
     fn only_what_the_program_made_can_be_shown() {

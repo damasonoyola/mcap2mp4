@@ -23,5 +23,20 @@
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
     }
   },
-  "bundle": { "active": false }
+  "bundle": {
+    "active": true,
+    "category": "Utility",
+    "shortDescription": "Turns camera recordings into MP4 files",
+    "longDescription": "Turns camera recordings (MCAP files holding H.264 video) into MP4 files without re-encoding the video, and plays them.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": { "minimumSystemVersion": "11.0" },
+    "linux": { "appimage": { "bundleMediaFramework": true } },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
 }

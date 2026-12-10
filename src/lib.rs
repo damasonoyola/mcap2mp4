@@ -7,6 +7,7 @@ pub mod library;
 pub mod mp4in;
 pub mod mp4out;
 pub mod naming;
+pub mod places;
 pub mod reader;
 pub mod timeutil;
 
