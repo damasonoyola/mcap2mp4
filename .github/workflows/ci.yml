@@ -28,22 +28,39 @@ jobs:
           rustup default stable
 
       # FFmpeg is compiled from source on Linux and macOS; that needs clang for the Rust
-      # bindings and nasm for the x86 code. The rest is what the window (Tauri, WebKitGTK)
-      # builds against.
+      # bindings, nasm for the x86 code and cmake for x265. The rest is what the window
+      # (Tauri, WebKitGTK) builds against.
       - name: Build tools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev pkg-config nasm \
+          sudo apt-get install -y clang libclang-dev cmake pkg-config nasm \
             libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev
 
+      # FFmpeg is built with the x264 and x265 encoders (GPL build). Those two are built
+      # once as static libraries into a folder that is cached; FFmpeg's own build finds
+      # them through pkg-config. The key is the script's hash, so a changed version pin
+      # rebuilds them. The runner image is in the key too: a library built on a newer Linux
+      # would pull a newer glibc into the AppImage.
+      - name: Encoder libraries cache (Linux, macOS)
+        if: runner.os != 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: ~/encoders
+          key: encoders-${{ matrix.os }}-${{ runner.arch }}-${{ hashFiles('tools/build_encoders.sh') }}
+
+      - name: x264 and x265 (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: tools/build_encoders.sh "$HOME/encoders" --github-env >> "$GITHUB_ENV"
+
       # Compiling FFmpeg from source on Windows needs a second toolchain, so a prebuilt
-      # LGPL build is linked instead. "latest" moves; pin a dated build before a release.
+      # build is linked instead. It is BtbN's GPL build, which has libx264 and libx265 in
+      # it. "latest" moves; pin a dated build before a release.
       - name: FFmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip"
           Invoke-WebRequest $url -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath C:\ffmpeg
           $dir = (Get-ChildItem C:\ffmpeg -Directory | Select-Object -First 1).FullName

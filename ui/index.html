@@ -16,9 +16,6 @@
   <div class="toolbar-actions">
     <button id="add-folder" class="button quiet">Add Folder…</button>
     <button id="add-files" class="button quiet">Add Files…</button>
-    <button id="about" class="button quiet icon" aria-label="About mcap2mp4" title="About mcap2mp4">
-      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v4"/><circle class="dot" cx="8" cy="5" r=".55"/></svg>
-    </button>
   </div>
 </header>
 
@@ -29,7 +26,7 @@
       <path d="M42 27.5v17l14-8.5z"/>
       <path d="M22 12v48M74 12v48"/>
     </svg>
-    <h1>Drop recordings here</h1>
+    <h1 id="empty-title">Drop recordings here</h1>
     <p>Drop a folder of .mcap recordings, or single files. Each camera becomes one video.</p>
     <div class="empty-actions">
       <button id="choose-folder" class="button primary">Choose Folder…</button>
@@ -138,6 +135,18 @@
       <label>To <input type="text" id="end" spellcheck="false" autocomplete="off"></label>
       <p id="range-problem" class="problem-text" hidden></p>
     </div>
+    <label class="option">
+      <input type="checkbox" id="smaller">
+      <span><strong>Make videos smaller</strong><small>Re-encodes the video at the same quality to the eye, dropping data the camera did not need. Much slower than copying. A video that would not come out smaller is copied as recorded.</small></span>
+    </label>
+    <div id="smaller-fields" class="range-fields" hidden>
+      <label>Format
+        <select id="smaller-codec">
+          <option value="h265">H.265, smallest files</option>
+          <option value="h264">H.264, for computers that cannot play H.265</option>
+        </select>
+      </label>
+    </div>
     <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
   </form>
 </dialog>
@@ -173,22 +182,6 @@
     </label>
     <p id="decoding-note" class="caption" hidden></p>
     <p id="settings-problem" class="problem-text" hidden></p>
-    <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
-  </form>
-</dialog>
-
-<dialog id="about-sheet" class="sheet about">
-  <form method="dialog">
-    <h2>mcap2mp4</h2>
-    <p id="about-version" class="caption"></p>
-    <p>Turns MCAPs into videos.</p>
-    <h3>FFmpeg</h3>
-    <p id="about-ffmpeg"></p>
-    <p class="caption" id="about-ffmpeg-build"></p>
-    <details>
-      <summary>FFmpeg licence text</summary>
-      <pre id="about-license"></pre>
-    </details>
     <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
   </form>
 </dialog>

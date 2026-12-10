@@ -18,6 +18,17 @@ pub fn iso(ns: u64) -> String {
     utc(ns).format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
+/// `2026-01-02T03:04:05.123456789Z`, to the nanosecond.
+pub fn exact(ns: u64) -> String {
+    utc(ns).format("%Y-%m-%dT%H:%M:%S%.9fZ").to_string()
+}
+
+/// Reads what [`exact`] writes.
+pub fn parse_exact(text: &str) -> Option<u64> {
+    let time = DateTime::parse_from_rfc3339(text.trim()).ok()?;
+    u64::try_from(time.timestamp_nanos_opt()?).ok()
+}
+
 /// `2026-01-02T03-04-05Z`, for file names.
 pub fn for_file_name(ns: u64) -> String {
     utc(ns).format("%Y-%m-%dT%H-%M-%SZ").to_string()
@@ -89,5 +100,13 @@ mod tests {
         assert!(parse("2554-01-01 00:00:00").is_ok());
         assert!(parse("2555-01-01 00:00:00").is_err());
         assert!(parse("9999-12-31 23:59:59").is_err());
+    }
+
+    #[test]
+    fn exact_times_survive_writing_and_reading() {
+        let ns = 1_787_543_192_524_104_617;
+        assert_eq!(exact(ns), "2026-08-24T03:46:32.524104617Z");
+        assert_eq!(parse_exact(&exact(ns)), Some(ns));
+        assert_eq!(parse_exact("not a time"), None);
     }
 }

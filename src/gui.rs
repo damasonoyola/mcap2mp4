@@ -4,6 +4,7 @@
 use crate::convert::{self, Cancelled, Event, Options};
 use crate::library::Library;
 use crate::places::{Decoding, Places, Settings};
+use crate::reencode::{self, Codec, Reencode};
 use crate::timeutil;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -16,8 +17,6 @@ use tauri::ipc::{Channel, Response};
 use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-
-const FFMPEG_LICENSE_TEXT: &str = include_str!("../licenses/FFmpeg-LGPL-2.1.txt");
 
 #[derive(Default)]
 struct Session {
@@ -57,7 +56,7 @@ struct Start {
     inputs: Vec<String>,
     /// Developer aids for looking at states that otherwise need clicks or another system:
     /// MCAP2MP4_CONVERT=1 converts as soon as the recordings are read, MCAP2MP4_SHOW opens
-    /// a sheet (options, about) or the viewer (view), MCAP2MP4_AT jumps the viewer that
+    /// a sheet (options) or the viewer (view), MCAP2MP4_AT jumps the viewer that
     /// many seconds in, MCAP2MP4_DECODING tries a decoding choice without saving it, MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another
     /// system's look (macos, windows, linux).
     convert: bool,
@@ -114,6 +113,29 @@ struct ConvertRequest {
     split_gb: Option<f64>,
     start: Option<String>,
     end: Option<String>,
+    /// Re-encode the video instead of copying it; absent means copy.
+    smaller: Option<Smaller>,
+}
+
+/// The page's "Make videos smaller" choice of format, by name.
+#[derive(Deserialize)]
+struct Smaller {
+    /// `h265` (the default when absent) or `h264`.
+    codec: Option<String>,
+}
+
+/// Turns the page's names into encoder settings; a name this program does not know is an
+/// error for the page to show, never a quiet fall back to copying.
+fn reencode_for(smaller: Option<&Smaller>) -> Result<Option<Reencode>, String> {
+    let Some(smaller) = smaller else {
+        return Ok(None);
+    };
+    let codec = match smaller.codec.as_deref() {
+        None | Some("h265") => Codec::H265,
+        Some("h264") => Codec::H264,
+        Some(other) => return Err(format!("unknown video format \"{other}\"")),
+    };
+    Ok(Some(reencode::same_quality(codec)))
 }
 
 #[derive(Clone, Serialize)]
@@ -141,15 +163,6 @@ struct JobResult {
     videos: Vec<VideoView>,
     /// What went wrong for recordings or cameras that produced no video.
     problems: Vec<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct About {
-    version: &'static str,
-    ffmpeg_build: String,
-    ffmpeg_license: String,
-    ffmpeg_license_text: &'static str,
 }
 
 fn paths(texts: &[String]) -> Vec<PathBuf> {
@@ -259,14 +272,16 @@ fn keyframe(session: State<Session>, camera: usize) -> Response {
     Response::new(picture.unwrap_or_default())
 }
 
-/// When each of a camera's frames is shown and which are keyframes: per frame, an f64 of
-/// milliseconds since 1970 UTC and a byte that is 1 for a keyframe.
+/// Where each of a camera's frames sits, when it is shown, and which are keyframes: per
+/// frame, two f64s of milliseconds since 1970 UTC (see `FrameRef::time` and `shown`) and a
+/// byte that is 1 for a keyframe.
 #[tauri::command]
 fn camera_index(session: State<Session>, camera: usize) -> Response {
     let mut out = Vec::new();
     if let Some(library) = library(&session) {
         for frame in library.cameras.get(camera).map_or(&[][..], |c| &c.frames) {
             out.extend_from_slice(&(frame.time as f64 / 1e6).to_le_bytes());
+            out.extend_from_slice(&(frame.shown as f64 / 1e6).to_le_bytes());
             out.push(u8::from(frame.keyframe));
         }
     }
@@ -314,6 +329,7 @@ fn convert_recordings(
             return Err("the end time must be after the start time".into());
         }
     }
+    let reencode = reencode_for(request.smaller.as_ref())?;
     let options = Options {
         out_dir: session.places.lock().unwrap().out_dir(),
         join: request.join,
@@ -324,6 +340,7 @@ fn convert_recordings(
             .split_gb
             .filter(|gb| *gb > 0.0)
             .map(|gb| (gb * 1e9 * 0.98) as u64),
+        reencode,
     };
     session.cancel.store(false, Ordering::Relaxed);
     session.revealable.lock().unwrap().result.clear();
@@ -415,6 +432,7 @@ fn save_clip(session: State<Session>, start_ms: f64, end_ms: f64) -> Result<JobR
         start: Some((start_ms * 1e6) as u64),
         end: Some((end_ms * 1e6) as u64),
         split_bytes: None,
+        reencode: None,
     };
     session.cancel.store(false, Ordering::Relaxed);
     let summary = convert::convert(&inputs, &options, &mut |_| {}, &session.cancel)
@@ -661,28 +679,6 @@ fn file_browser(path: &Path) -> Command {
     command
 }
 
-#[tauri::command]
-fn about() -> About {
-    use ffmpeg_next::ffi;
-    let read = |text: *const std::os::raw::c_char| {
-        if text.is_null() {
-            return String::new();
-        }
-        // SAFETY: FFmpeg returns pointers to its own static, NUL-terminated strings.
-        unsafe { std::ffi::CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    // SAFETY: plain getters with no preconditions.
-    let (build, license) = unsafe { (read(ffi::av_version_info()), read(ffi::avcodec_license())) };
-    About {
-        version: env!("CARGO_PKG_VERSION"),
-        ffmpeg_build: build,
-        ffmpeg_license: license,
-        ffmpeg_license_text: FFMPEG_LICENSE_TEXT,
-    }
-}
-
 /// Developer aid: problems in the page's own code are printed where the program was started.
 #[tauri::command]
 fn page_error(message: String) {
@@ -751,7 +747,6 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
             set_decoding,
             cancel,
             reveal,
-            about,
             page_error
         ])
         .run(tauri::generate_context!())
@@ -773,6 +768,19 @@ mod tests {
         assert!(revealable.allows(Path::new("/out/pictures/a.png")));
         assert!(!revealable.allows(Path::new("/out/b.mp4")));
         assert!(!revealable.allows(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn smaller_names_become_settings_and_unknown_ones_are_errors() {
+        let smaller = |codec: Option<&str>| Smaller {
+            codec: codec.map(String::from),
+        };
+        assert_eq!(reencode_for(None), Ok(None));
+        let default = reencode_for(Some(&smaller(None))).unwrap().unwrap();
+        assert_eq!(default, reencode::same_quality(Codec::H265));
+        let h264 = reencode_for(Some(&smaller(Some("h264")))).unwrap();
+        assert_eq!(h264, Some(reencode::same_quality(Codec::H264)));
+        assert!(reencode_for(Some(&smaller(Some("vp9")))).is_err());
     }
 
     #[test]

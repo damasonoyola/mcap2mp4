@@ -24,7 +24,7 @@ const state = {
   scanError: null,
   clip: { start: null, end: null, saving: false },   // the part marked in the viewer
   out: { path: '', chosen: false },   // where this set's videos go; chosen = picked for this set
-  options: { join: true, split: false, splitGb: 1, range: false, start: '', end: '' },
+  options: { join: true, split: false, splitGb: 1, range: false, start: '', end: '', smaller: false, codec: 'h265' },
   rangeDefault: { start: '', end: '' },  // what the range fields were last filled with
   thumbs: new Map(),    // camera number -> its drawn thumbnail
   job: null,            // { done, total } while converting
@@ -253,7 +253,7 @@ async function convert() {
     if (event.kind === 'progress') state.job = { done: event.done, total: event.total };
     renderFooter();
   };
-  const { join, split, splitGb, range, start, end } = state.options;
+  const { join, split, splitGb, range, start, end, smaller, codec } = state.options;
   try {
     state.result = await invoke('convert_recordings', {
       request: {
@@ -262,6 +262,7 @@ async function convert() {
         splitGb: split ? Number(splitGb) : null,
         start: range ? start : null,
         end: range ? end : null,
+        smaller: smaller ? { codec } : null,
       },
       onEvent: events,
     });
@@ -332,12 +333,14 @@ function renderFooter() {
   if (!state.options.join) notes.push('one video per file');
   if (state.options.split) notes.push(`split at ${state.options.splitGb} GB`);
   if (state.options.range) notes.push('part of the recording');
+  if (state.options.smaller) notes.push(`smaller, ${state.options.codec === 'h265' ? 'H.265' : 'H.264'}`);
   $('options-note').textContent = notes.join(', ');
 
   $('progress').hidden = !job;
   if (job) {
     $('progress-fill').style.width = `${job.total ? (100 * job.done) / job.total : 0}%`;
-    $('progress-text').textContent = `${job.done} of ${plural(job.total, 'recording', 'recordings')}`;
+    const counted = `${job.done} of ${plural(job.total, 'recording', 'recordings')}`;
+    $('progress-text').textContent = state.options.smaller ? `${counted}. Re-encoding takes a while.` : counted;
   }
   $('cancel').hidden = !job;
 
@@ -385,10 +388,13 @@ function render() {
       ? `${state.readingCount[0]} of ${plural(state.readingCount[1], 'recording', 'recordings')}`
       : 'Looking for cameras';
   }
-  const emptyText = $('empty').querySelector('p');
-  emptyText.textContent = state.scanError
+  // Convert makes videos from recordings; View plays recordings and videos alike.
+  $('empty-title').textContent = viewing ? 'Drop recordings or videos here' : 'Drop recordings here';
+  $('empty').querySelector('p').textContent = state.scanError
     ? `That could not be used: ${state.scanError}.`
-    : 'Drop a folder of .mcap recordings or .mp4 videos, or single files. Each recorded camera becomes one video.';
+    : viewing
+      ? 'Drop .mcap recordings or .mp4 videos, or a folder of them. Every camera plays side by side.'
+      : 'Drop a folder of .mcap recordings, or single files. Each camera becomes one video.';
 
   if (scan) {
     $('headline').textContent = scan.cameras.length
@@ -605,6 +611,8 @@ function openOptions() {
   $('split').checked = o.split;
   $('split-gb').value = o.splitGb;
   $('range').checked = o.range;
+  $('smaller').checked = o.smaller;
+  $('smaller-codec').value = o.codec;
   $('start').value = o.start;
   $('end').value = o.end;
   syncOptions();
@@ -619,7 +627,10 @@ function syncOptions() {
     range: $('range').checked,
     start: $('start').value,
     end: $('end').value,
+    smaller: $('smaller').checked,
+    codec: $('smaller-codec').value,
   });
+  $('smaller-fields').hidden = !state.options.smaller;
   $('range-fields').hidden = !state.options.range;
   const problem = rangeProblem();
   $('range-problem').hidden = !problem;
@@ -628,15 +639,6 @@ function syncOptions() {
   state.result = null;
   state.failure = null;
   render();
-}
-
-async function openAbout() {
-  const about = await invoke('about');
-  $('about-version').textContent = `Version ${about.version}`;
-  $('about-ffmpeg').textContent = `This software uses libraries from the FFmpeg project (ffmpeg.org) under the ${about.ffmpegLicense}.`;
-  $('about-ffmpeg-build').textContent = `FFmpeg build ${about.ffmpegBuild}. Its source code is available from ffmpeg.org.`;
-  $('about-license').textContent = about.ffmpegLicenseText;
-  $('about-sheet').showModal();
 }
 
 // Wiring
@@ -689,7 +691,6 @@ listen('open-settings', openSettings);
 for (const choice of document.querySelectorAll('input[name="decoding"]')) choice.onchange = () => changeDecoding(choice.value);
 $('open-options').onclick = openOptions;
 $('options').addEventListener('input', syncOptions);
-$('about').onclick = openAbout;
 $('convert').onclick = convert;
 $('cancel').onclick = () => invoke('cancel');
 $('show').onclick = () => invoke('reveal', { path: state.result.videos[0].path });
@@ -714,7 +715,6 @@ invoke('start').then(async start => {
   if (start.inputs.length) await addInputs(start.inputs);
   if (start.convert && state.scan) await convert();
   if (start.show === 'options' && state.scan) openOptions();
-  if (start.show === 'about') openAbout();
   if (start.show === 'view' && state.scan) {
     setTab('view');
     // Jump while paused, then play for a few seconds; after each, save pictures and say

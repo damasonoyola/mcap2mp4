@@ -1,14 +1,17 @@
 //! Turns recordings into MP4 files: one video per camera, joined across the recording's
 //! files by default, with each frame at the time it was recorded.
 
+use crate::encode::Reencoder;
 use crate::mp4out::{self, Mp4Writer, VideoInfo};
 use crate::reader::{self, Frame};
+use crate::reencode::Reencode;
 use crate::{h264, naming, timeutil};
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 
 /// A jump this long between two frames means recording stopped and started again (or a
 /// file is missing). The frames after it cannot build on the ones before, so writing
@@ -27,6 +30,9 @@ const MAX_RUN_UP_FRAMES: usize = 2000;
 /// camera's own frame spacing has not been seen yet.
 const DEFAULT_STEP_NS: u64 = 100_000_000;
 
+/// While re-encoding, say how far it got this often: a long video takes minutes.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub const MANIFEST_NAME: &str = "video_manifest.csv";
 
 pub struct Options {
@@ -38,6 +44,8 @@ pub struct Options {
     pub end: Option<u64>,
     /// Start a new file before a video grows past this many bytes.
     pub split_bytes: Option<u64>,
+    /// Re-encode the video with these settings instead of copying it as recorded.
+    pub reencode: Option<crate::reencode::Reencode>,
 }
 
 /// One line of the manifest: a video that was written, or a problem that was found.
@@ -250,11 +258,33 @@ trait Sink {
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()>;
     fn frames(&self) -> u64;
     fn bytes(&self) -> u64;
+    /// Whether a new file must start with this keyframe to stay under `limit` bytes.
+    fn would_pass(&self, limit: u64, keyframe: &[u8]) -> bool {
+        self.frames() > 0 && self.bytes() + keyframe.len() as u64 > limit
+    }
     /// Completes the file; `frame_spacing_ns` is how long the last frame is shown.
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<()>;
+    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished>;
 }
 
-struct Ffmpeg;
+/// What became of a finished file.
+#[derive(Debug, Default, PartialEq)]
+struct Finished {
+    /// Frames written that could not be decoded and so are not in it.
+    undecodable: u64,
+    /// The video was kept as recorded, because re-encoding did not make it smaller.
+    kept_copy: bool,
+    /// The CRF the video was re-encoded at, when it was chosen by measuring.
+    chosen_crf: Option<u8>,
+    /// Measuring was asked for but could not be done, so the fallback CRF was used.
+    unmeasured: bool,
+}
+
+/// Copies the video as recorded, or re-encodes it with each decoder and encoder using up
+/// to `threads` threads (0: every core).
+struct Ffmpeg {
+    reencode: Option<Reencode>,
+    threads: usize,
+}
 
 impl Backend for Ffmpeg {
     fn probe(&self, keyframe: &[u8]) -> Result<VideoInfo> {
@@ -268,13 +298,412 @@ impl Backend for Ffmpeg {
         info: &VideoInfo,
         start: u64,
     ) -> Result<Box<dyn Sink>> {
-        Ok(Box::new(Mp4Writer::create(
+        Ok(match self.reencode {
+            None => Box::new(Mp4Writer::create(path, parameter_sets, info, start)?),
+            Some(settings) if settings.target.is_some() => Box::new(Tuned {
+                file: FileSetup {
+                    path: path.to_path_buf(),
+                    parameter_sets: parameter_sets.to_vec(),
+                    info: info.clone(),
+                    start,
+                },
+                settings,
+                threads: self.threads,
+                sample: Vec::new(),
+                sample_bytes: 0,
+                writing: None,
+            }),
+            Some(settings) => {
+                reencoding_sink(path, parameter_sets, info, start, settings, self.threads)?
+            }
+        })
+    }
+}
+
+/// A re-encoding writer at fixed settings: on its own, or beside a copy when the smaller of
+/// the two is to be kept.
+fn reencoding_sink(
+    path: &Path,
+    parameter_sets: &[u8],
+    info: &VideoInfo,
+    start: u64,
+    settings: Reencode,
+    threads: usize,
+) -> Result<Box<dyn Sink>> {
+    let reencoded = Reencoder::create(path, parameter_sets, info, start, settings, threads)?;
+    if !settings.keep_if_smaller {
+        return Ok(Box::new(reencoded));
+    }
+    // Beside the re-encode, with a name the program never gives a video.
+    let copy_path = path.with_extension("copy.mp4");
+    let copy_file = RemoveOnDrop(copy_path.clone());
+    Ok(Box::new(SmallerOfTwo {
+        copy: Mp4Writer::create(&copy_path, parameter_sets, info, start)?,
+        reencoded,
+        path: path.to_path_buf(),
+        copy_file,
+    }))
+}
+
+/// Frames from the start of a video tried at several settings before it is encoded. About
+/// five to twelve seconds of the cameras seen so far.
+const SAMPLE_FRAMES: usize = 100;
+
+/// The CRFs searched, lowest (best) first.
+const CRF_RANGE: std::ops::RangeInclusive<u8> = 10..=36;
+
+/// What a file is created from.
+struct FileSetup {
+    path: PathBuf,
+    parameter_sets: Vec<u8>,
+    info: VideoInfo,
+    start: u64,
+}
+
+/// Tries at a lower CRF after the whole video missed the target, at most.
+const MAX_RETRIES: usize = 3;
+
+/// How much SSIM a CRF step changes, about, on the footage measured: used to guess how far
+/// down to go after a miss.
+const SSIM_PER_CRF: f64 = 0.0025;
+
+/// What measuring decided for the first try.
+enum Choice {
+    Crf(u8),
+    /// No CRF keeps the quality and makes the sample smaller: keep the video as recorded.
+    Copy,
+    /// The sample could not be measured: re-encode at the fallback CRF.
+    Unmeasured,
+}
+
+/// The writers a measured video goes to once its first CRF is chosen: the re-encode, the
+/// copy as recorded (kept if it wins, and what the re-encode is checked against), and the
+/// frames themselves, so a retry can encode them again with their exact times.
+struct Writing {
+    choice: Choice,
+    reencoded: Option<Reencoder>,
+    copy: Mp4Writer,
+    copy_file: RemoveOnDrop,
+    frames: Option<(std::io::BufWriter<std::fs::File>, RemoveOnDrop)>,
+}
+
+/// Holds a video's first frames, finds the highest CRF that keeps them at the target
+/// SSIM, writes the whole video at it, then checks the whole video and tries a lower CRF
+/// if it falls short.
+struct Tuned {
+    file: FileSetup,
+    settings: Reencode,
+    threads: usize,
+    sample: Vec<(u64, Vec<u8>, bool)>,
+    sample_bytes: u64,
+    writing: Option<Writing>,
+}
+
+impl Tuned {
+    fn fixed(&self, crf: u8) -> Reencode {
+        Reencode {
+            crf,
+            target: None,
+            ..self.settings
+        }
+    }
+
+    fn side_file(&self, name: &str) -> RemoveOnDrop {
+        RemoveOnDrop(self.file.path.with_extension(format!("{name}.mp4")))
+    }
+
+    fn reencoder(&self, path: &Path, crf: u8) -> Result<Reencoder> {
+        let FileSetup {
+            parameter_sets,
+            info,
+            start,
+            ..
+        } = &self.file;
+        Reencoder::create(
+            path,
+            parameter_sets,
+            info,
+            *start,
+            self.fixed(crf),
+            self.threads,
+        )
+    }
+
+    /// Measures the sample, starts the writers, and hands them the sample.
+    fn start_writing(&mut self, frame_spacing_ns: u64) -> Result<()> {
+        let choice = match self.measure(frame_spacing_ns) {
+            Ok(Some(crf)) => Choice::Crf(crf),
+            Ok(None) => Choice::Copy,
+            Err(_) => Choice::Unmeasured,
+        };
+        let FileSetup {
             path,
             parameter_sets,
             info,
             start,
-        )?))
+        } = &self.file;
+        let copy_file = self.side_file("copy");
+        let copy = Mp4Writer::create(&copy_file.0, parameter_sets, info, *start)?;
+        let (reencoded, frames) = match choice {
+            Choice::Copy => (None, None),
+            Choice::Crf(crf) => {
+                let spool = RemoveOnDrop(path.with_extension("frames"));
+                let file = std::fs::File::create(&spool.0)
+                    .with_context(|| format!("cannot create {}", spool.0.display()))?;
+                (
+                    Some(self.reencoder(path, crf)?),
+                    Some((std::io::BufWriter::new(file), spool)),
+                )
+            }
+            Choice::Unmeasured => (Some(self.reencoder(path, self.settings.crf)?), None),
+        };
+        let mut writing = Writing {
+            choice,
+            reencoded,
+            copy,
+            copy_file,
+            frames,
+        };
+        for (time, frame, keyframe) in std::mem::take(&mut self.sample) {
+            writing.write(time, &frame, keyframe)?;
+        }
+        self.writing = Some(writing);
+        Ok(())
     }
+
+    /// The highest CRF whose re-encode of the sample keeps the target SSIM and is smaller
+    /// than the sample as recorded; None when there is none. A higher CRF never looks
+    /// better, so a binary search over the range finds it in a few tries.
+    fn measure(&self, frame_spacing_ns: u64) -> Result<Option<u8>> {
+        let target = self.settings.target.expect("only made with a target");
+        let FileSetup {
+            parameter_sets,
+            info,
+            start,
+            ..
+        } = &self.file;
+        let recorded = self.side_file("sample");
+        let mut copy = Mp4Writer::create(&recorded.0, parameter_sets, info, *start)?;
+        for (time, frame, keyframe) in &self.sample {
+            copy.write(*time, frame, *keyframe)?;
+        }
+        copy.finish(frame_spacing_ns)?;
+        let recorded_bytes = std::fs::metadata(&recorded.0)?.len();
+
+        let mut tried: HashMap<u8, (bool, u64)> = HashMap::new();
+        let mut attempt = |crf: u8| -> Result<(bool, u64)> {
+            if let Some(&result) = tried.get(&crf) {
+                return Ok(result);
+            }
+            let encoded = self.side_file(&format!("sample{crf}"));
+            let mut writer = self.reencoder(&encoded.0, crf)?;
+            for (time, frame, keyframe) in &self.sample {
+                writer.write(*time, frame, *keyframe)?;
+            }
+            writer.finish(frame_spacing_ns)?;
+            let (ssim, _) = crate::quality::compare_videos(&recorded.0, &encoded.0)?;
+            let result = (ssim >= target, std::fs::metadata(&encoded.0)?.len());
+            tried.insert(crf, result);
+            Ok(result)
+        };
+        let (mut low, mut high) = (*CRF_RANGE.start(), *CRF_RANGE.end());
+        if !attempt(low)?.0 {
+            return Ok(None);
+        }
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            if attempt(middle)?.0 {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        let (_, bytes) = attempt(low)?;
+        Ok((bytes < recorded_bytes).then_some(low))
+    }
+
+    /// Encodes the saved frames again at `crf` into `path`.
+    fn encode_again(
+        &self,
+        frames: &Path,
+        path: &Path,
+        crf: u8,
+        frame_spacing_ns: u64,
+    ) -> Result<u64> {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(
+            std::fs::File::open(frames)
+                .with_context(|| format!("cannot read {}", frames.display()))?,
+        );
+        let mut writer = self.reencoder(path, crf)?;
+        let mut head = [0u8; 13];
+        let mut data = Vec::new();
+        loop {
+            match reader.read_exact(&mut head) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            let time = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+            let keyframe = head[8] != 0;
+            let length = u32::from_le_bytes(head[9..].try_into().expect("4 bytes")) as usize;
+            data.resize(length, 0);
+            reader.read_exact(&mut data)?;
+            writer.write(time, &data, keyframe)?;
+        }
+        writer.finish(frame_spacing_ns)
+    }
+}
+
+impl Writing {
+    fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
+        use std::io::Write;
+        self.copy.write(time, frame, keyframe)?;
+        if let Some((file, _)) = self.frames.as_mut() {
+            file.write_all(&time.to_le_bytes())?;
+            file.write_all(&[u8::from(keyframe)])?;
+            file.write_all(&(frame.len() as u32).to_le_bytes())?;
+            file.write_all(frame)?;
+        }
+        if let Some(reencoded) = self.reencoded.as_mut() {
+            reencoded.write(time, frame, keyframe)?;
+        }
+        Ok(())
+    }
+}
+
+impl Sink for Tuned {
+    fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
+        if let Some(writing) = self.writing.as_mut() {
+            return writing.write(time, frame, keyframe);
+        }
+        self.sample.push((time, frame.to_vec(), keyframe));
+        self.sample_bytes += frame.len() as u64;
+        if self.sample.len() >= SAMPLE_FRAMES {
+            let spacing = sample_spacing(&self.sample);
+            self.start_writing(spacing)?;
+        }
+        Ok(())
+    }
+
+    fn frames(&self) -> u64 {
+        match &self.writing {
+            Some(writing) => writing.copy.frames(),
+            None => self.sample.len() as u64,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match &self.writing {
+            Some(Writing {
+                copy,
+                reencoded: Some(reencoded),
+                ..
+            }) => copy.bytes().max(reencoded.bytes()),
+            Some(writing) => writing.copy.bytes(),
+            None => self.sample_bytes,
+        }
+    }
+
+    /// Either file may be the one kept, so a new part starts before either passes.
+    fn would_pass(&self, limit: u64, keyframe: &[u8]) -> bool {
+        match &self.writing {
+            Some(writing) => {
+                Sink::would_pass(&writing.copy, limit, keyframe)
+                    || writing
+                        .reencoded
+                        .as_ref()
+                        .is_some_and(|r| r.would_pass(limit))
+            }
+            None => self.frames() > 0 && self.bytes() + keyframe.len() as u64 > limit,
+        }
+    }
+
+    fn finish(mut self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+        use std::io::Write;
+        if self.writing.is_none() {
+            // A video shorter than the sample is measured on all of it.
+            self.start_writing(frame_spacing_ns)?;
+        }
+        let Writing {
+            choice,
+            reencoded,
+            copy,
+            copy_file,
+            frames,
+        } = self.writing.take().expect("started above");
+        copy.finish(frame_spacing_ns)?;
+        let path = self.file.path.clone();
+        let size = |path: &Path| -> Result<u64> {
+            Ok(std::fs::metadata(path)
+                .with_context(|| format!("cannot read {}", path.display()))?
+                .len())
+        };
+        let keep_copy = || -> Result<Finished> {
+            std::fs::rename(&copy_file.0, &path)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            Ok(Finished {
+                kept_copy: true,
+                ..Finished::default()
+            })
+        };
+        let Some(reencoded) = reencoded else {
+            return keep_copy();
+        };
+        let mut undecodable = reencoded.finish(frame_spacing_ns)?;
+        let copy_bytes = size(&copy_file.0)?;
+        let Choice::Crf(mut crf) = choice else {
+            // Unmeasured: the fallback CRF, still never larger than the recording.
+            if size(&path)? >= copy_bytes {
+                return keep_copy();
+            }
+            return Ok(Finished {
+                undecodable,
+                unmeasured: true,
+                ..Finished::default()
+            });
+        };
+        let target = self.settings.target.expect("only made with a target");
+        let (mut frames_file, spool) = frames.expect("kept when a CRF was chosen");
+        frames_file.flush()?;
+        drop(frames_file);
+        // The sample can be easier than the rest: check the whole video, and go lower
+        // until it holds the quality, staying smaller than the recording.
+        for retry in 0..=MAX_RETRIES {
+            if size(&path)? >= copy_bytes {
+                return keep_copy();
+            }
+            let (ssim, _) = crate::quality::compare_videos(&copy_file.0, &path)?;
+            if ssim >= target {
+                return Ok(Finished {
+                    undecodable,
+                    chosen_crf: Some(crf),
+                    ..Finished::default()
+                });
+            }
+            let steps = ((target - ssim) / SSIM_PER_CRF).ceil().clamp(1.0, 8.0) as u8;
+            if retry == MAX_RETRIES || crf <= *CRF_RANGE.start() {
+                break;
+            }
+            crf = crf.saturating_sub(steps).max(*CRF_RANGE.start());
+            let again = self.side_file("retry");
+            undecodable = self.encode_again(&spool.0, &again.0, crf, frame_spacing_ns)?;
+            std::fs::rename(&again.0, &path)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+        }
+        keep_copy()
+    }
+}
+
+/// The usual spacing between the sample's frames, for how long its last frame is shown.
+fn sample_spacing(sample: &[(u64, Vec<u8>, bool)]) -> u64 {
+    let mut gaps: Vec<u64> = sample
+        .windows(2)
+        .map(|pair| pair[1].0.saturating_sub(pair[0].0))
+        .filter(|&gap| gap > 0)
+        .collect();
+    gaps.sort_unstable();
+    gaps.get(gaps.len() / 2).copied().unwrap_or(DEFAULT_STEP_NS)
 }
 
 impl Sink for Mp4Writer {
@@ -290,8 +719,103 @@ impl Sink for Mp4Writer {
         Mp4Writer::bytes(self)
     }
 
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<()> {
-        Mp4Writer::finish(*self, frame_spacing_ns)
+    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+        Mp4Writer::finish(*self, frame_spacing_ns)?;
+        Ok(Finished::default())
+    }
+}
+
+impl Sink for Reencoder {
+    fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
+        Reencoder::write(self, time, frame, keyframe)
+    }
+
+    fn frames(&self) -> u64 {
+        Reencoder::frames(self)
+    }
+
+    fn bytes(&self) -> u64 {
+        Reencoder::bytes(self)
+    }
+
+    fn would_pass(&self, limit: u64, _keyframe: &[u8]) -> bool {
+        Reencoder::would_pass(self, limit)
+    }
+
+    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+        Ok(Finished {
+            undecodable: Reencoder::finish(*self, frame_spacing_ns)?,
+            ..Finished::default()
+        })
+    }
+}
+
+/// Re-encodes and, beside it, copies the video as recorded; when both are done keeps
+/// whichever file is smaller. Copying costs little next to encoding, and this way the
+/// recordings are read once.
+struct SmallerOfTwo {
+    reencoded: Reencoder,
+    copy: Mp4Writer,
+    path: PathBuf,
+    /// Removes the copy's file if the run stops before the choice is made.
+    copy_file: RemoveOnDrop,
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Sink for SmallerOfTwo {
+    fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
+        self.copy.write(time, frame, keyframe)?;
+        self.reencoded.write(time, frame, keyframe)
+    }
+
+    fn frames(&self) -> u64 {
+        self.copy.frames()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.copy.bytes().max(self.reencoded.bytes())
+    }
+
+    /// Either file may be the one kept, so a new part starts before either passes.
+    fn would_pass(&self, limit: u64, keyframe: &[u8]) -> bool {
+        Sink::would_pass(&self.copy, limit, keyframe) || self.reencoded.would_pass(limit)
+    }
+
+    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+        let SmallerOfTwo {
+            reencoded,
+            copy,
+            path,
+            copy_file,
+        } = *self;
+        let undecodable = reencoded.finish(frame_spacing_ns)?;
+        copy.finish(frame_spacing_ns)?;
+        let size = |path: &Path| {
+            std::fs::metadata(path)
+                .map(|m| m.len())
+                .with_context(|| format!("cannot read {}", path.display()))
+        };
+        if size(&path)? < size(&copy_file.0)? {
+            return Ok(Finished {
+                undecodable,
+                ..Finished::default()
+            });
+        }
+        std::fs::rename(&copy_file.0, &path)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(Finished {
+            // The copy holds every frame as recorded.
+            undecodable: 0,
+            kept_copy: true,
+            ..Finished::default()
+        })
     }
 }
 
@@ -338,6 +862,14 @@ struct Track {
     step: u64,
     in_range: u64,
     skipped: u64,
+    /// Frames re-encoding left out because they could not be decoded.
+    undecodable: u64,
+    /// Parts kept as recorded because re-encoding did not make them smaller.
+    kept_copies: u32,
+    /// The CRFs measuring chose for the parts that were re-encoded.
+    chosen_crfs: Vec<u8>,
+    /// A part's quality could not be measured, so the fallback CRF was used.
+    unmeasured: bool,
     cut_off_sources: u32,
     /// Got frames from the file being read now.
     touched: bool,
@@ -365,6 +897,10 @@ impl Track {
             step: DEFAULT_STEP_NS,
             in_range: 0,
             skipped: 0,
+            undecodable: 0,
+            kept_copies: 0,
+            chosen_crfs: Vec::new(),
+            unmeasured: false,
             cut_off_sources: 0,
             touched: false,
             problem: None,
@@ -517,7 +1053,7 @@ impl Track {
         }
 
         if let (true, Some(limit), Some(writer)) = (keyframe, options.split_bytes, &self.writer) {
-            if writer.frames() > 0 && writer.bytes() + data.len() as u64 > limit {
+            if writer.would_pass(limit, data) {
                 self.close_part()?;
             }
         }
@@ -559,12 +1095,24 @@ impl Track {
 
     fn close_part(&mut self) -> Result<()> {
         if let Some(writer) = self.writer.take() {
-            writer.finish(self.step)?;
-            self.parts.extend(self.current.take());
+            let finished = writer.finish(self.step)?;
+            self.undecodable += finished.undecodable;
+            self.kept_copies += u32::from(finished.kept_copy);
+            if let Some(crf) = finished.chosen_crf {
+                self.chosen_crfs.push(crf);
+            }
+            self.unmeasured |= finished.unmeasured;
+            if let Some(mut part) = self.current.take() {
+                part.frames -= finished.undecodable;
+                self.parts.push(part);
+            }
         }
         Ok(())
     }
 }
+
+/// A video's status note when re-encoding would not have made it smaller.
+const KEPT_AS_RECORDED: &str = "kept as recorded: re-encoding would not have made it smaller";
 
 const TIMES_OUT_OF_RANGE: &str =
     "the recorded times are too large for a video (the recording's clock is wrong)";
@@ -577,9 +1125,20 @@ fn left_out(count: u64) -> String {
     }
 }
 
+/// How many frames re-encoding could not decode, as it appears in a video's status.
+fn not_decoded(count: u64) -> String {
+    match count {
+        1 => "1 frame left out: it could not be decoded".to_string(),
+        n => format!("{n} frames left out: they could not be decoded"),
+    }
+}
+
 struct Run<'a> {
     options: &'a Options,
     report: &'a mut dyn FnMut(Event),
+    /// Held while a video's name is chosen and the video moved to it, so cameras finished
+    /// at the same moment on other threads never pick the same name.
+    naming: &'a Mutex<()>,
     rows: Vec<Row>,
     outputs: Vec<PathBuf>,
     converted: usize,
@@ -587,7 +1146,76 @@ struct Run<'a> {
     empty: usize,
 }
 
-impl Run<'_> {
+/// What one part of a run produced, to be merged into the whole.
+struct Outcome {
+    rows: Vec<Row>,
+    outputs: Vec<PathBuf>,
+    converted: usize,
+    failed: usize,
+    empty: usize,
+}
+
+impl<'a> Run<'a> {
+    fn new(options: &'a Options, report: &'a mut dyn FnMut(Event), naming: &'a Mutex<()>) -> Self {
+        Run {
+            options,
+            report,
+            naming,
+            rows: Vec::new(),
+            outputs: Vec::new(),
+            converted: 0,
+            failed: 0,
+            empty: 0,
+        }
+    }
+
+    fn outcome(self) -> Outcome {
+        Outcome {
+            rows: self.rows,
+            outputs: self.outputs,
+            converted: self.converted,
+            failed: self.failed,
+            empty: self.empty,
+        }
+    }
+
+    fn absorb(&mut self, outcome: Outcome) {
+        self.rows.extend(outcome.rows);
+        self.outputs.extend(outcome.outputs);
+        self.converted += outcome.converted;
+        self.failed += outcome.failed;
+        self.empty += outcome.empty;
+    }
+
+    /// Says what was kept when the run stopped early. Whatever was unfinished has already
+    /// been removed, when its tracks were dropped.
+    fn cancelled(&mut self, error: &anyhow::Error) {
+        if error.is::<Cancelled>() {
+            let kept = self.outputs.len();
+            if kept > 0 {
+                self.say(&format!("Cancelled. {kept} finished video(s) were kept."));
+            }
+        }
+    }
+
+    /// Writes the manifest and sums up.
+    fn summary(mut self) -> Result<Summary> {
+        let manifest = write_manifest(&self.options.out_dir, &mut self.rows)?;
+        self.say(&format!(
+            "Done. {} video(s) written, {} failed, {} empty.",
+            self.converted, self.failed, self.empty
+        ));
+        self.say(&format!("Manifest: {}", manifest.display()));
+        Ok(Summary {
+            rows: self.rows,
+            outputs: self.outputs,
+            manifest,
+            converted: self.converted,
+            failed: self.failed,
+            empty: self.empty,
+        })
+    }
+
     fn say(&mut self, line: &str) {
         (self.report)(Event::Log(line));
     }
@@ -658,6 +1286,7 @@ impl Run<'_> {
                 format!("{unique}_part{:02}.mp4", i + 1)
             }
         };
+        let _naming = self.naming.lock().unwrap_or_else(|e| e.into_inner());
         let taken = self.names_in_out_dir()?;
         let mut unique = base.clone();
         let mut n = 2;
@@ -673,6 +1302,27 @@ impl Run<'_> {
         }
         if track.skipped > 0 {
             notes.push(left_out(track.skipped));
+        }
+        if track.undecodable > 0 {
+            notes.push(not_decoded(track.undecodable));
+        }
+        if !track.chosen_crfs.is_empty() {
+            let mut crfs = track.chosen_crfs.clone();
+            crfs.sort_unstable();
+            crfs.dedup();
+            let list: Vec<String> = crfs.iter().map(u8::to_string).collect();
+            notes.push(format!("re-encoded at CRF {}", list.join(", ")));
+        }
+        if track.unmeasured {
+            notes.push(format!(
+                "quality could not be measured, re-encoded at CRF {}",
+                self.options.reencode.map_or(0, |r| r.crf)
+            ));
+        }
+        match (track.kept_copies, count) {
+            (0, _) => {}
+            (1, 1) => notes.push(KEPT_AS_RECORDED.to_string()),
+            (n, _) => notes.push(format!("{n} of {count} parts {KEPT_AS_RECORDED}")),
         }
         let status = if notes.is_empty() {
             "OK".to_string()
@@ -721,6 +1371,13 @@ impl Run<'_> {
     }
 }
 
+/// A number for a new track, unique in the whole program: a track's unfinished files are
+/// named by it, and cameras converted side by side share the output folder.
+fn next_track_id() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Cameras are kept apart by folder as well as topic, so two recorders' files dropped
 /// together are never joined into one video.
 type TrackKey = (PathBuf, String);
@@ -735,7 +1392,14 @@ pub fn convert(
     report: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Result<Summary> {
-    convert_with(&Ffmpeg, inputs, options, report, cancel)
+    let Some(reencode) = options.reencode else {
+        let backend = Ffmpeg {
+            reencode: None,
+            threads: 0,
+        };
+        return convert_with(&backend, inputs, options, report, cancel);
+    };
+    convert_side_by_side(reencode, inputs, options, report, cancel)
 }
 
 fn convert_with(
@@ -752,16 +1416,8 @@ fn convert_with(
     } = require_recordings(scan_recordings(inputs)?)?;
     std::fs::create_dir_all(&options.out_dir)
         .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
-
-    let mut run = Run {
-        options,
-        report,
-        rows: Vec::new(),
-        outputs: Vec::new(),
-        converted: 0,
-        failed: 0,
-        empty: 0,
-    };
+    let naming = Mutex::new(());
+    let mut run = Run::new(options, report, &naming);
     run.say(&format!(
         "Converting {} recording(s) into {}",
         files.len(),
@@ -772,137 +1428,293 @@ fn convert_with(
         // that was asked for is known to be missing.
         run.problem("", format!("SKIPPED - {reason}"));
     }
+    let mut progress = |done| Event::Progress {
+        done,
+        total: files.len(),
+    };
+    convert_files(backend, &files, &mut run, cancel, &mut progress).inspect_err(|e| {
+        run.cancelled(e);
+    })?;
+    run.summary()
+}
+
+/// Re-encodes the cameras side by side, as many at once as this computer can take (see
+/// `machine`). Files that share a camera are converted together, in order, so every rule
+/// about joining, breaks and splits works as it does one camera at a time.
+fn convert_side_by_side(
+    reencode: Reencode,
+    inputs: &[PathBuf],
+    options: &Options,
+    report: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Result<Summary> {
+    let Scan {
+        recordings: files,
+        skipped,
+        ..
+    } = require_recordings(scan_recordings(inputs)?)?;
+    std::fs::create_dir_all(&options.out_dir)
+        .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
+    let groups = camera_groups(&files);
+    let plan = crate::machine::plan_here(groups.len());
+    let naming = Mutex::new(());
+    let mut run = Run::new(options, report, &naming);
+    run.say(&format!(
+        "Converting {} recording(s) into {}, {} at a time",
+        files.len(),
+        options.out_dir.display(),
+        plan.at_once
+    ));
+    for reason in skipped {
+        run.problem("", format!("SKIPPED - {reason}"));
+    }
+    let backend = Ffmpeg {
+        reencode: Some(reencode),
+        threads: plan.threads,
+    };
+
+    // Each thread converts whole groups and sends what it has to say here, where `report`
+    // lives; the shared queue hands out the next group to whichever thread is free.
+    enum Said {
+        Log(String),
+        FileDone,
+        Finished(Box<Result<Outcome>>),
+    }
+    let queue = Mutex::new(groups.into_iter());
+    let total = files.len();
+    let (tell, heard) = mpsc::channel::<Said>();
+    let results = std::thread::scope(|scope| {
+        for _ in 0..plan.at_once {
+            let tell = tell.clone();
+            let (queue, naming, backend) = (&queue, &naming, &backend);
+            scope.spawn(move || loop {
+                let Some(group) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                    return;
+                };
+                let mut say = |event: Event| {
+                    let said = match event {
+                        Event::Log(line) => Said::Log(line.to_string()),
+                        Event::Progress { .. } => Said::FileDone,
+                    };
+                    let _ = tell.send(said);
+                };
+                let mut part = Run::new(options, &mut say, naming);
+                let mut progress = |_| Event::Progress { done: 0, total: 0 };
+                let result = convert_files(backend, &group, &mut part, cancel, &mut progress)
+                    .map(|()| part.outcome());
+                let failed = result.is_err();
+                let _ = tell.send(Said::Finished(Box::new(result)));
+                if failed {
+                    // The rest of the run stops: one camera failing to write is the
+                    // whole run's problem, as when converting one camera at a time.
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            });
+        }
+        drop(tell);
+        let mut done = 0;
+        let mut results = Vec::new();
+        for said in heard {
+            match said {
+                Said::Log(line) => run.say(&line),
+                Said::FileDone => {
+                    done += 1;
+                    (run.report)(Event::Progress { done, total });
+                }
+                Said::Finished(result) => results.push(*result),
+            }
+        }
+        results
+    });
+
+    // The first real failure is the one to report; cancelling after it is only its echo.
+    let mut first_error = None;
+    for result in results {
+        match result {
+            Ok(outcome) => run.absorb(outcome),
+            Err(e) => {
+                let echo = e.is::<Cancelled>() && first_error.is_some();
+                if !echo
+                    && first_error
+                        .as_ref()
+                        .is_none_or(|f: &anyhow::Error| f.is::<Cancelled>())
+                {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        run.cancelled(&e);
+        return Err(e);
+    }
+    run.summary()
+}
+
+/// The recordings in groups that can be converted apart: files that share a camera (the
+/// same folder and topic) are in one group, in their original order. A file that cannot be
+/// read, or holds no video, is a group of its own, so it is reported as usual.
+fn camera_groups(files: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let mut owner: BTreeMap<TrackKey, usize> = BTreeMap::new();
+    // Union-find over the files: `parent[i]` leads to the group's first file.
+    let mut parent: Vec<usize> = (0..files.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for (index, path) in files.iter().enumerate() {
+        let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let mut topics = HashSet::new();
+        let _ = reader::read_video(path, |frame| {
+            topics.insert(frame.topic.to_string());
+            Ok(())
+        });
+        for topic in topics {
+            match owner.entry((folder.clone(), topic)) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(index);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    let (a, b) = (root(&mut parent, *slot.get()), root(&mut parent, index));
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
+    for (index, path) in files.iter().enumerate() {
+        groups
+            .entry(root(&mut parent, index))
+            .or_default()
+            .push(path.clone());
+    }
+    groups.into_values().collect()
+}
+
+/// Converts `files`, in order, into `run`. `progress` makes the event sent after each file
+/// from how many are done.
+fn convert_files(
+    backend: &dyn Backend,
+    files: &[PathBuf],
+    run: &mut Run,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize) -> Event<'static>,
+) -> Result<()> {
+    let options = run.options;
     let mut tracks: BTreeMap<TrackKey, Track> = BTreeMap::new();
     // With one video per file, a track closed by a break waits here until the end of its
     // file, when it is known how many cameras the file holds and so how to name it.
     let mut closed_in_file: Vec<Track> = Vec::new();
-    let mut next_id = 0;
+    let started = std::time::Instant::now();
+    let mut reported = started;
+    let mut frames_read = 0u64;
 
-    let mut work = || -> Result<()> {
-        for (index, path) in files.iter().enumerate() {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
-            // A failure to write is the whole run's problem; a failure to read is this file's.
-            let mut write_error = None;
-            let read = reader::read_video(path, |frame| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Cancelled.into());
-                }
-                let key = (folder.clone(), frame.topic.to_string());
-                let track = tracks.entry(key).or_insert_with(|| {
-                    next_id += 1;
-                    Track::new(frame.topic, next_id)
-                });
-                let mut step = || -> Result<()> {
-                    if track.breaks_here(options, &frame) {
-                        next_id += 1;
-                        let mut finished = std::mem::replace(track, track.successor(next_id));
-                        if options.join {
-                            run.finalize(finished, None)?;
-                        } else {
-                            finished.close_part()?;
-                            closed_in_file.push(finished);
-                        }
+    for (index, path) in files.iter().enumerate() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        // A failure to write is the whole run's problem; a failure to read is this file's.
+        let mut write_error = None;
+        let read = reader::read_video(path, |frame| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
+            }
+            let key = (folder.clone(), frame.topic.to_string());
+            let track = tracks
+                .entry(key)
+                .or_insert_with(|| Track::new(frame.topic, next_track_id()));
+            let mut step = || -> Result<()> {
+                if track.breaks_here(options, &frame) {
+                    let mut finished = std::mem::replace(track, track.successor(next_track_id()));
+                    if options.join {
+                        run.finalize(finished, None)?;
+                    } else {
+                        finished.close_part()?;
+                        closed_in_file.push(finished);
                     }
-                    track.feed(backend, options, &frame)
+                }
+                track.feed(backend, options, &frame)
+            };
+            let fed = step().inspect_err(|e| write_error = Some(format!("{e:#}")));
+            frames_read += 1;
+            if options.reencode.is_some() && reported.elapsed() >= PROGRESS_EVERY {
+                reported = std::time::Instant::now();
+                let rate = frames_read as f64 / started.elapsed().as_secs_f64();
+                run.say(&format!(
+                    "    re-encoding: {frames_read} frames so far, {rate:.0} a second"
+                ));
+            }
+            fed
+        });
+        match read {
+            Err(e) if e.is::<Cancelled>() => return Err(e),
+            Err(e) if write_error.is_some() => return Err(e),
+            Err(e) => {
+                run.say(&format!("{name}: cannot be read"));
+                run.failed += 1;
+                run.problem("", format!("FAILED - {name}: {e:#}"));
+            }
+            Ok(read) => {
+                let cut = if read.cut_off.is_some() {
+                    ", cut off (all complete frames kept)"
+                } else {
+                    ""
                 };
-                step().inspect_err(|e| write_error = Some(format!("{e:#}")))
-            });
-            match read {
-                Err(e) if e.is::<Cancelled>() => return Err(e),
-                Err(e) if write_error.is_some() => return Err(e),
-                Err(e) => {
-                    run.say(&format!("{name}: cannot be read"));
+                run.say(&format!("{name}: {} video frames{cut}", read.frames));
+                if read.frames == 0 {
+                    run.empty += 1;
+                    run.problem("", format!("EMPTY - {name} has no camera video in it"));
+                }
+                if read.unreadable > 0 {
                     run.failed += 1;
-                    run.problem("", format!("FAILED - {name}: {e:#}"));
+                    run.problem(
+                        "",
+                        format!(
+                            "FAILED - {name}: {} video messages could not be read and were left out",
+                            read.unreadable
+                        ),
+                    );
                 }
-                Ok(read) => {
-                    let cut = if read.cut_off.is_some() {
-                        ", cut off (all complete frames kept)"
-                    } else {
-                        ""
-                    };
-                    run.say(&format!("{name}: {} video frames{cut}", read.frames));
-                    if read.frames == 0 {
-                        run.empty += 1;
-                        run.problem("", format!("EMPTY - {name} has no camera video in it"));
-                    }
-                    if read.unreadable > 0 {
-                        run.failed += 1;
-                        run.problem(
-                            "",
-                            format!(
-                                "FAILED - {name}: {} video messages could not be read and were left out",
-                                read.unreadable
-                            ),
-                        );
-                    }
-                    let cut_off = u32::from(read.cut_off.is_some());
-                    for track in tracks.values_mut().filter(|t| t.touched) {
-                        track.cut_off_sources += cut_off;
-                        track.touched = false;
-                    }
-                    // A track closed by a break was fed by this file too.
-                    for track in closed_in_file.iter_mut().filter(|t| t.touched) {
-                        track.cut_off_sources += cut_off;
-                        track.touched = false;
-                    }
+                let cut_off = u32::from(read.cut_off.is_some());
+                for track in tracks.values_mut().filter(|t| t.touched) {
+                    track.cut_off_sources += cut_off;
+                    track.touched = false;
                 }
-            }
-            (run.report)(Event::Progress {
-                done: index + 1,
-                total: files.len(),
-            });
-            if !options.join {
-                let base = naming::output_base(&name);
-                let mut all = std::mem::take(&mut closed_in_file);
-                all.extend(std::mem::take(&mut tracks).into_values());
-                let labels: HashSet<&str> = all.iter().map(|t| t.label.as_str()).collect();
-                let several = labels.len() > 1;
-                for track in all {
-                    let base = if several {
-                        format!("{base}_{}", naming::sanitize(&track.label))
-                    } else {
-                        base.clone()
-                    };
-                    run.finalize(track, Some(base))?;
+                // A track closed by a break was fed by this file too.
+                for track in closed_in_file.iter_mut().filter(|t| t.touched) {
+                    track.cut_off_sources += cut_off;
+                    track.touched = false;
                 }
             }
         }
-        for track in std::mem::take(&mut tracks).into_values() {
-            run.finalize(track, None)?;
-        }
-        Ok(())
-    };
-
-    // Whatever work() leaves unfinished is removed when the tracks are dropped.
-    work().inspect_err(|e| {
-        if e.is::<Cancelled>() {
-            let kept = run.outputs.len();
-            if kept > 0 {
-                run.say(&format!("Cancelled. {kept} finished video(s) were kept."));
+        (run.report)(progress(index + 1));
+        if !options.join {
+            let base = naming::output_base(&name);
+            let mut all = std::mem::take(&mut closed_in_file);
+            all.extend(std::mem::take(&mut tracks).into_values());
+            let labels: HashSet<&str> = all.iter().map(|t| t.label.as_str()).collect();
+            let several = labels.len() > 1;
+            for track in all {
+                let base = if several {
+                    format!("{base}_{}", naming::sanitize(&track.label))
+                } else {
+                    base.clone()
+                };
+                run.finalize(track, Some(base))?;
             }
         }
-    })?;
-
-    let manifest = write_manifest(&options.out_dir, &mut run.rows)?;
-    run.say(&format!(
-        "Done. {} video(s) written, {} failed, {} empty.",
-        run.converted, run.failed, run.empty
-    ));
-    run.say(&format!("Manifest: {}", manifest.display()));
-    Ok(Summary {
-        rows: run.rows,
-        outputs: run.outputs,
-        manifest,
-        converted: run.converted,
-        failed: run.failed,
-        empty: run.empty,
-    })
+    }
+    for track in std::mem::take(&mut tracks).into_values() {
+        run.finalize(track, None)?;
+    }
+    Ok(())
 }
 
 fn csv_field(text: &str) -> String {
@@ -1025,6 +1837,7 @@ mod tests {
             start: None,
             end: None,
             split_bytes: None,
+            reencode: None,
         };
         let summary = convert(&[input], &options, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!((summary.converted, summary.failed), (0, 1));
@@ -1193,12 +2006,12 @@ mod tests {
             self.bytes
         }
 
-        fn finish(self: Box<Self>, _frame_spacing_ns: u64) -> Result<()> {
+        fn finish(self: Box<Self>, _frame_spacing_ns: u64) -> Result<Finished> {
             if self.fail_finish {
                 bail!("the disk is full");
             }
             self.videos.borrow_mut()[self.index].finished = true;
-            Ok(())
+            Ok(Finished::default())
         }
     }
 
@@ -1209,6 +2022,7 @@ mod tests {
             start: None,
             end: None,
             split_bytes: None,
+            reencode: None,
         }
     }
 
@@ -1658,5 +2472,35 @@ mod tests {
         let scan = scan_media(&direct).unwrap();
         assert_eq!(relative(&scan.videos), ["with_recordings/mp4/a.mp4"]);
         assert!(require_media(scan_media(&[root.join("named")]).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn files_that_share_a_camera_are_grouped_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let a = write_recording(dir.path(), "a.mcap", &burst("front_video", T0, 4, 1));
+        let b = write_recording(dir.path(), "b.mcap", &burst("back_video", T0, 4, 1));
+        // c holds both cameras, so a, b and c belong together.
+        let mut both = burst("front_video", T0 + S, 4, 1);
+        both.extend(burst("back_video", T0 + S, 4, 1));
+        let c = write_recording(dir.path(), "c.mcap", &both);
+        let d = write_recording(dir.path(), "d.mcap", &burst("side_video", T0, 4, 1));
+        // The same camera name in another folder is another recorder's camera.
+        let e = write_recording(&other, "e.mcap", &burst("front_video", T0, 4, 1));
+        let unreadable = dir.path().join("f.mcap");
+        std::fs::write(&unreadable, b"not a recording").unwrap();
+        let files = [
+            a.clone(),
+            b.clone(),
+            c.clone(),
+            d.clone(),
+            e.clone(),
+            unreadable.clone(),
+        ];
+        assert_eq!(
+            camera_groups(&files),
+            vec![vec![a, b, c], vec![d], vec![e], vec![unreadable]]
+        );
     }
 }

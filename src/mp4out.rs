@@ -11,8 +11,35 @@ use std::path::Path;
 
 /// Ticks per second for frame times in the MP4. 90 000 is the usual video clock and is
 /// fine enough for any camera frame rate.
-const TIMESCALE: i32 = 90_000;
+pub(crate) const TIMESCALE: i32 = 90_000;
 
+/// Starts the `comment` of every MP4 this program writes, followed by the exact time the
+/// first frame was recorded.
+pub const STARTED: &str = "recording started ";
+
+/// The metadata that says when a video starts. `creation_time` is what players show, but
+/// an MP4 header holds whole seconds only; the comment keeps the nanoseconds, so videos of
+/// different cameras line up exactly when played together.
+pub fn start_metadata(start: u64) -> ff::Dictionary<'static> {
+    let mut metadata = ff::Dictionary::new();
+    metadata.set("creation_time", &timeutil::iso(start));
+    metadata.set("comment", &format!("{STARTED}{}", timeutil::exact(start)));
+    metadata
+}
+
+/// When a video starts, from the metadata above, or from `creation_time` alone for an MP4
+/// written by another program.
+pub fn start_of(metadata: &ff::DictionaryRef) -> Option<u64> {
+    metadata
+        .get("comment")
+        .and_then(|text| text.strip_prefix(STARTED))
+        .and_then(timeutil::parse_exact)
+        .or_else(|| {
+            metadata
+                .get("creation_time")
+                .and_then(|text| timeutil::parse(text).ok())
+        })
+}
 #[derive(Clone)]
 pub struct VideoInfo {
     pub width: u32,
@@ -44,6 +71,15 @@ pub fn probe(keyframe: &[u8]) -> Result<VideoInfo> {
         height,
         reorders_frames: decoder.has_b_frames(),
     })
+}
+
+/// Nanoseconds as ticks of `time_base`, rounded to the nearest tick.
+pub(crate) fn ticks(time_base: ff::Rational, ns: u64) -> i64 {
+    let (num, den) = (
+        time_base.numerator() as i128,
+        time_base.denominator() as i128,
+    );
+    ((ns as i128 * den + num * 500_000_000) / (num * 1_000_000_000)) as i64
 }
 
 pub struct Mp4Writer {
@@ -98,9 +134,7 @@ impl Mp4Writer {
             }
         }
         // Metadata has to be in place before the header is written.
-        let mut metadata = ff::Dictionary::new();
-        metadata.set("creation_time", &timeutil::iso(start));
-        output.set_metadata(metadata);
+        output.set_metadata(start_metadata(start));
         output.write_header().context("cannot start the MP4 file")?;
         // FFmpeg may adjust the clock when it writes the header; use what it settled on.
         let time_base = output
@@ -118,11 +152,7 @@ impl Mp4Writer {
     }
 
     fn ticks(&self, ns: u64) -> i64 {
-        let (num, den) = (
-            self.time_base.numerator() as i128,
-            self.time_base.denominator() as i128,
-        );
-        ((ns as i128 * den + num * 500_000_000) / (num * 1_000_000_000)) as i64
+        ticks(self.time_base, ns)
     }
 
     /// Adds one frame, shown at `log_time` (nanoseconds). Frames must arrive in playing

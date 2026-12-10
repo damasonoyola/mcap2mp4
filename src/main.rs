@@ -7,6 +7,7 @@
 use anyhow::{bail, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use mcap2mp4::convert::{self, Event, Options};
+use mcap2mp4::reencode::{self, Codec};
 use mcap2mp4::{naming, reader, timeutil};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,6 +49,26 @@ enum Command {
         /// Start a new file before a video passes this size, e.g. 1 for chat uploads
         #[arg(long, value_name = "GB")]
         split_gb: Option<f64>,
+        /// Re-encode to make videos smaller at the same quality (slow). A video that would
+        /// not come out smaller is copied as recorded instead
+        #[arg(long)]
+        smaller: bool,
+        /// Video format when re-encoding
+        #[arg(long, value_enum, default_value_t = CodecArg::H265, requires = "smaller")]
+        codec: CodecArg,
+        /// Re-encoding quality number to use instead of searching for the same-quality one:
+        /// lower is better and larger
+        #[arg(long, requires = "smaller", value_parser = clap::value_parser!(u8).range(0..=51))]
+        crf: Option<u8>,
+        /// Re-encoding speed instead of medium: slower gives smaller files
+        #[arg(long, value_name = "NAME", requires = "smaller", value_parser = reencode::EFFORTS)]
+        effort: Option<String>,
+        /// Shrink the picture to at most this many lines high when re-encoding
+        #[arg(long, value_name = "N", requires = "smaller", value_parser = clap::value_parser!(u32).range(2..))]
+        max_height: Option<u32>,
+        /// Keep the re-encode even when it is larger, for comparing the two
+        #[arg(long, requires = "smaller", hide = true)]
+        always_reencode: bool,
     },
     /// List the cameras in recordings
     Info {
@@ -59,6 +80,15 @@ enum Command {
     /// Print every video frame's time and SHA-256, for checking against another reader
     #[command(hide = true)]
     Frames { input: PathBuf },
+    /// Print the mean SSIM of a video against a reference, for checking the measure
+    #[command(hide = true)]
+    Ssim { reference: PathBuf, video: PathBuf },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CodecArg {
+    H264,
+    H265,
 }
 
 fn main() -> ExitCode {
@@ -149,6 +179,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             start,
             end,
             split_gb,
+            smaller,
+            codec,
+            crf,
+            effort,
+            max_height,
+            always_reencode,
         } => {
             let out_dir = out.unwrap_or_else(|| convert::default_out_dir(&inputs));
             let split_bytes = match split_gb {
@@ -165,6 +201,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 start: start.as_deref().map(timeutil::parse).transpose()?,
                 end: end.as_deref().map(timeutil::parse).transpose()?,
                 split_bytes,
+                reencode: smaller.then(|| {
+                    let codec = match codec {
+                        CodecArg::H264 => Codec::H264,
+                        CodecArg::H265 => Codec::H265,
+                    };
+                    let mut settings = reencode::same_quality(codec);
+                    if let Some(crf) = crf {
+                        // A quality number given by hand is used as it is, not searched for.
+                        settings.crf = crf;
+                        settings.target = None;
+                    }
+                    if let Some(effort) = effort {
+                        settings.effort = reencode::EFFORTS
+                            .into_iter()
+                            .find(|name| *name == effort)
+                            .expect("clap checked the name");
+                    }
+                    settings.max_height = max_height.or(settings.max_height);
+                    settings.keep_if_smaller = !always_reencode;
+                    settings
+                }),
             };
             let summary = convert::convert(
                 &inputs,
@@ -200,6 +257,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 writeln!(out, "{} {hash}", frame.log_time)?;
                 Ok(())
             })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ssim { reference, video } => {
+            let (ssim, pictures) = mcap2mp4::quality::compare_videos(&reference, &video)?;
+            println!("{ssim:.6} over {pictures} pictures");
             Ok(ExitCode::SUCCESS)
         }
     }

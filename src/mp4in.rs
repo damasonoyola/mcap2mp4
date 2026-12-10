@@ -5,7 +5,7 @@
 //! (SPS and PPS) once, in the stream header. Frames handed out here are Annex-B (units
 //! separated by 00 00 00 01) and every keyframe carries its parameter sets.
 
-use crate::{h264, timeutil};
+use crate::{h264, h265};
 use anyhow::{bail, Context, Result};
 use ffmpeg_next as ff;
 use std::path::Path;
@@ -36,8 +36,9 @@ const START_CODE: [u8; 4] = [0, 0, 0, 1];
 pub struct Layout {
     /// Bytes of the length in front of each unit; None when frames are already Annex-B.
     length_size: Option<usize>,
-    /// SPS and PPS in Annex-B form.
+    /// The stream's parameter sets in Annex-B form.
     parameter_sets: Vec<u8>,
+    h265: bool,
 }
 
 impl Layout {
@@ -53,23 +54,79 @@ impl Layout {
         if out.is_empty() {
             return None;
         }
-        let keyframe = h264::is_keyframe(out);
-        if keyframe && h264::parameter_sets(out).is_none() {
+        let (keyframe, has_sets) = if self.h265 {
+            (h265::is_keyframe(out), h265::parameter_sets(out).is_some())
+        } else {
+            (h264::is_keyframe(out), h264::parameter_sets(out).is_some())
+        };
+        if keyframe && !has_sets {
             out.splice(0..0, self.parameter_sets.iter().copied());
         }
         Some(keyframe)
     }
+
+    /// The video format's short name, as a recording gives it.
+    pub fn format(&self) -> &'static str {
+        if self.h265 {
+            "h265"
+        } else {
+            "h264"
+        }
+    }
+
+    /// What a decoder calls the stream of a frame made by `frame` (see `h264::codec_string`).
+    pub fn codec_string(&self, frame: &[u8]) -> Option<String> {
+        if self.h265 {
+            h265::codec_string(frame)
+        } else {
+            h264::codec_string(frame)
+        }
+    }
 }
 
-/// Reads the stream header: an `avcC` record (the usual MP4 form) or Annex-B parameter sets.
-fn read_layout(extradata: &[u8]) -> Result<Layout> {
+/// Reads the stream header: an `avcC` or `hvcC` record (the usual MP4 forms) or Annex-B
+/// parameter sets.
+fn read_layout(extradata: &[u8], h265: bool) -> Result<Layout> {
     if extradata.starts_with(&[0, 0, 1]) || extradata.starts_with(&START_CODE) {
         return Ok(Layout {
             length_size: None,
             parameter_sets: extradata.to_vec(),
+            h265,
         });
     }
     let damaged = || "the video's header is damaged";
+    if h265 {
+        // hvcC: 21 bytes of stream description, then 6 reserved bits + length size - 1, the
+        // number of arrays, and per array: the unit type, a 2-byte count, and the units,
+        // each with a 2-byte length. The arrays come in the order VPS, SPS, PPS.
+        let Some(([1, .., size, arrays], mut rest)) = extradata.split_at_checked(23) else {
+            bail!(damaged());
+        };
+        let mut parameter_sets = Vec::new();
+        for _ in 0..*arrays {
+            let [_, high, low, tail @ ..] = rest else {
+                bail!(damaged());
+            };
+            rest = tail;
+            for _ in 0..u16::from_be_bytes([*high, *low]) {
+                let [high, low, tail @ ..] = rest else {
+                    bail!(damaged());
+                };
+                let len = usize::from(u16::from_be_bytes([*high, *low]));
+                if tail.len() < len {
+                    bail!(damaged());
+                }
+                parameter_sets.extend_from_slice(&START_CODE);
+                parameter_sets.extend_from_slice(&tail[..len]);
+                rest = &tail[len..];
+            }
+        }
+        return Ok(Layout {
+            length_size: Some(usize::from(size & 3) + 1),
+            parameter_sets,
+            h265,
+        });
+    }
     // avcC: version, profile, compatibility, level, 6 reserved bits + length size - 1,
     // 3 reserved bits + SPS count, the SPSs, PPS count, the PPSs. Each set has a 2-byte length.
     let [1, _, _, _, size, rest @ ..] = extradata else {
@@ -106,6 +163,7 @@ fn read_layout(extradata: &[u8]) -> Result<Layout> {
     Ok(Layout {
         length_size: Some(length_size),
         parameter_sets,
+        h265,
     })
 }
 
@@ -161,9 +219,9 @@ fn open_video(path: &Path) -> Result<Opened> {
     let index = stream.index();
     let time_base = stream.time_base();
     let codec = stream.parameters().id();
-    if codec != ff::codec::Id::H264 {
+    if codec != ff::codec::Id::H264 && codec != ff::codec::Id::HEVC {
         bail!(
-            "the video in {} is {}, not H.264; only H.264 video can be played",
+            "the video in {} is {}; only H.264 and H.265 video can be played",
             path.display(),
             codec.name()
         );
@@ -187,12 +245,9 @@ fn open_video(path: &Path) -> Result<Opened> {
                 std::slice::from_raw_parts((*raw).extradata, (*raw).extradata_size as usize)
             }
         };
-        read_layout(extradata)?
+        read_layout(extradata, codec == ff::codec::Id::HEVC)?
     };
-    let start = input
-        .metadata()
-        .get("creation_time")
-        .and_then(|text| timeutil::parse(text).ok());
+    let start = crate::mp4out::start_of(&input.metadata());
     Ok(Opened {
         input,
         index,
@@ -359,7 +414,7 @@ mod tests {
             0xe1, 0, 4, 0x67, 0x4d, 0x40, 0x29, // one SPS
             1, 0, 2, 0x68, 0xee, // one PPS
         ];
-        let layout = read_layout(&avcc).unwrap();
+        let layout = read_layout(&avcc, false).unwrap();
         assert_eq!(layout.length_size, Some(4));
         assert_eq!(
             layout.parameter_sets,
@@ -375,11 +430,11 @@ mod tests {
     #[test]
     fn annex_b_headers_are_kept_and_damaged_ones_refused() {
         let annex_b = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
-        let layout = read_layout(&annex_b).unwrap();
+        let layout = read_layout(&annex_b, false).unwrap();
         assert_eq!(layout.length_size, None);
         assert_eq!(layout.parameter_sets, annex_b);
-        assert!(read_layout(&[1, 0x4d, 0x40, 0x29, 0xff, 0xe1, 0, 9, 0x67]).is_err());
-        assert!(read_layout(&[]).is_err());
+        assert!(read_layout(&[1, 0x4d, 0x40, 0x29, 0xff, 0xe1, 0, 9, 0x67], false).is_err());
+        assert!(read_layout(&[], false).is_err());
     }
 
     #[test]
@@ -387,6 +442,7 @@ mod tests {
         let layout = Layout {
             length_size: Some(4),
             parameter_sets: vec![0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2],
+            h265: false,
         };
         let mut out = Vec::new();
         let keyframe = [0, 0, 0, 2, 0x65, 9];
@@ -407,5 +463,27 @@ mod tests {
         assert_eq!(layout.frame(&[0, 0, 0, 2, 0x41, 9], &mut out), Some(false));
         assert_eq!(out, [0, 0, 0, 1, 0x41, 9]);
         assert_eq!(layout.frame(&[0, 0, 0, 9, 0x41], &mut out), None);
+    }
+
+    #[test]
+    fn parameter_sets_come_out_of_an_hvcc_record() {
+        let mut hvcc = vec![1u8; 21];
+        hvcc.extend_from_slice(&[0xff, 3]); // length size 4, three arrays
+        for (kind, unit) in [(32u8, [0x40u8, 1]), (33, [0x42, 1]), (34, [0x44, 1])] {
+            hvcc.extend_from_slice(&[kind, 0, 1, 0, 2]);
+            hvcc.extend_from_slice(&unit);
+        }
+        let layout = read_layout(&hvcc, true).unwrap();
+        assert_eq!(layout.length_size, Some(4));
+        assert_eq!(layout.format(), "h265");
+        assert!(h265::parameter_sets(&layout.parameter_sets).is_some());
+        // A keyframe stored without its parameter sets gets them in front.
+        let mut frame = Vec::new();
+        assert_eq!(
+            layout.frame(&[0, 0, 0, 3, 19 << 1, 1, 9], &mut frame),
+            Some(true)
+        );
+        assert!(frame.starts_with(&layout.parameter_sets));
+        assert!(read_layout(&hvcc[..30], true).is_err());
     }
 }

@@ -13,7 +13,7 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 enumset = "1"
-ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling"] }
 mcap = "0.26"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
@@ -24,10 +24,12 @@ sha2 = "0.10"
 tauri = { version = "2", features = ["custom-protocol"] }
 tauri-plugin-dialog = "2"
 
-# FFmpeg writes the MP4s. It is compiled from source and linked in, LGPL parts only.
+# FFmpeg writes the MP4s and holds the x264 and x265 encoders, so the program as built is
+# under the GPL. It is compiled from source and linked in; tools/build_encoders.sh builds
+# the encoders first.
 # Windows links a prebuilt FFmpeg found through FFMPEG_DIR.
 [target.'cfg(not(target_os = "windows"))'.dependencies]
-ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "build"] }
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "swscale", "build", "build-lib-x264", "build-lib-x265", "build-license-gpl"] }
 
 [dev-dependencies]
 # Tests write recordings the way a recorder does.

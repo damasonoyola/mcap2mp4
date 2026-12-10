@@ -47,7 +47,8 @@ const Viewer = (() => {
     constructor(index, info, host) {
       this.index = index;
       this.info = info;
-      this.times = new Float64Array(0);
+      this.times = new Float64Array(0);   // where each frame sits, never running backwards
+      this.stamps = new Float64Array(0);  // when each frame is shown
       this.keys = new Uint8Array(0);
       this.next = 0;            // next frame to hand to the decoder
       this.queue = [];          // decoded pictures waiting for their moment
@@ -84,12 +85,14 @@ const Viewer = (() => {
     async load() {
       const raw = await invoke('camera_index', { camera: this.index });
       const view = new DataView(raw);
-      const count = raw.byteLength / 9;
+      const count = raw.byteLength / 17;
       this.times = new Float64Array(count);
+      this.stamps = new Float64Array(count);
       this.keys = new Uint8Array(count);
       for (let i = 0; i < count; i++) {
-        this.times[i] = view.getFloat64(i * 9, true);
-        this.keys[i] = view.getUint8(i * 9 + 8);
+        this.times[i] = view.getFloat64(i * 17, true);
+        this.stamps[i] = view.getFloat64(i * 17 + 8, true);
+        this.keys[i] = view.getUint8(i * 17 + 16);
       }
       if (!this.info.codec || typeof VideoDecoder === 'undefined') {
         this.fail('This camera cannot be played here.');
@@ -191,7 +194,7 @@ const Viewer = (() => {
           at += 4 + length;
           this.decoder.decode(new EncodedVideoChunk({
             type: this.keys[from + i] ? 'key' : 'delta',
-            timestamp: stamp(this.times[from + i]),
+            timestamp: stamp(this.stamps[from + i]),
             data,
           }));
         }

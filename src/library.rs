@@ -25,9 +25,14 @@ enum Place {
 }
 
 pub struct FrameRef {
-    /// When the frame is shown, nanoseconds since 1970 UTC: its recorded time, moved
-    /// forward where needed so a camera's times never run backwards.
+    /// Where the frame sits on the camera's clock, nanoseconds since 1970 UTC: its recorded
+    /// time, moved forward where needed so these times never run backwards in stored
+    /// order. Frames are found by this time.
     pub time: u64,
+    /// When the frame is shown, on the same clock. The same as `time`, except in a video
+    /// whose encoder stores some frames before frames shown earlier: there, `time` is
+    /// pushed forward and this keeps the real moment.
+    pub shown: u64,
     pub keyframe: bool,
     place: Place,
 }
@@ -159,8 +164,10 @@ impl Library {
                     }
                 }
                 let earliest = camera.frames.last().map_or(0, |previous| previous.time + 1);
+                let time = frame.log_time.max(earliest);
                 camera.frames.push(FrameRef {
-                    time: frame.log_time.max(earliest),
+                    time,
+                    shown: time,
                     keyframe,
                     place: match frame.position {
                         Some(offset) => Place::File {
@@ -231,6 +238,7 @@ impl Library {
             let earliest = frames.last().map_or(0, |previous| previous.time + 1);
             frames.push(FrameRef {
                 time: sample.time.max(earliest),
+                shown: sample.time,
                 keyframe: sample.keyframe,
                 place: Place::Video {
                     file,
@@ -252,7 +260,7 @@ impl Library {
             folder: path.parent().unwrap_or(Path::new("")).to_path_buf(),
             files: 1,
             bytes,
-            format: "h264".into(),
+            format: layout.format().into(),
             cut_off_files: 0,
             codec: None,
             first_picture: None,
@@ -264,7 +272,7 @@ impl Library {
             let Some(bytes) = stored_frame(&map, Some(&layout), &frame.place) else {
                 continue;
             };
-            if let Some(codec) = h264::codec_string(&bytes) {
+            if let Some(codec) = layout.codec_string(&bytes) {
                 camera.codec = Some(codec);
                 camera.first_picture = Some(index);
                 break;

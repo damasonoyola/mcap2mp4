@@ -189,6 +189,7 @@ fn breaks_and_backwards_time() {
         start: None,
         end: None,
         split_bytes: None,
+        reencode: None,
     };
     let summary =
         convert::convert(&[recording], &options, &mut |_| {}, &AtomicBool::new(false)).unwrap();
