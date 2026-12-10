@@ -158,6 +158,20 @@
       <span id="save-location" class="caption"></span>
       <button type="button" id="choose-location" class="button">Choose…</button>
     </div>
+    <h3>How video is played</h3>
+    <label class="option">
+      <input type="radio" name="decoding" value="automatic">
+      <span><strong>Automatic</strong><small>Uses the computer's video hardware when it can, and the processor when it cannot.</small></span>
+    </label>
+    <label class="option">
+      <input type="radio" name="decoding" value="hardware">
+      <span><strong>Hardware</strong><small>The graphics card or the chip's video decoder.</small></span>
+    </label>
+    <label class="option">
+      <input type="radio" name="decoding" value="software">
+      <span><strong>Software</strong><small>The processor only. Slower, but worth trying if the picture looks wrong.</small></span>
+    </label>
+    <p id="decoding-note" class="caption" hidden></p>
     <p id="settings-problem" class="problem-text" hidden></p>
     <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
   </form>

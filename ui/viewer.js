@@ -20,12 +20,28 @@ const Viewer = (() => {
   let anchor = null;        // { wall, time } the clock runs from while playing
   let solo = null;          // index of the enlarged camera, if any
   let active = false;       // the View tab is showing
+  // What the web view is asked for under each choice in Settings.
+  const ACCELERATION = { automatic: 'no-preference', hardware: 'prefer-hardware', software: 'prefer-software' };
+  let decoding = 'automatic';
   let onChange = () => {};
   let onSave = () => {};      // a camera's own Save Picture button was pressed
   let rafId = 0;
 
   // Frame times are sent to the decoder as whole microseconds from the start.
   const stamp = ms => Math.round((ms - startMs) * 1000);
+
+  // How to start a decoder for a stream. A choice this computer cannot honour falls back
+  // to automatic, so the camera still plays; `fellBack` says that happened.
+  async function decoderConfig(codec) {
+    const plain = { codec, optimizeForLatency: true };
+    const wanted = { ...plain, hardwareAcceleration: ACCELERATION[decoding] };
+    try {
+      if ((await VideoDecoder.isConfigSupported(wanted)).supported) return { config: wanted, fellBack: false };
+    } catch {
+      // Falls through to the plain settings.
+    }
+    return { config: plain, fellBack: decoding !== 'automatic' };
+  }
 
   class Tile {
     constructor(index, info, host) {
@@ -77,7 +93,15 @@ const Viewer = (() => {
       }
       if (!this.info.codec || typeof VideoDecoder === 'undefined') {
         this.fail('This camera cannot be played here.');
+      } else {
+        await this.chooseDecoder();
       }
+    }
+
+    // Works out how this camera's decoder is started under the current choice.
+    async chooseDecoder() {
+      if (this.problem) return;
+      ({ config: this.config, fellBack: this.fellBack } = await decoderConfig(this.info.codec));
     }
 
     fail(text) {
@@ -102,7 +126,7 @@ const Viewer = (() => {
           if (generation === this.generation) this.fail(`This camera's video could not be decoded (${problem.message || problem}).`);
         },
       });
-      this.decoder.configure({ codec: this.info.codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' });
+      this.decoder.configure(this.config);
     }
 
     // Index of the last frame at or before a moment, or -1.
@@ -328,6 +352,17 @@ const Viewer = (() => {
     pause,
     toggle() { playing ? pause() : play(); },
     step(ms) { seek(nowMs + ms); },
+    decoderConfig,
+
+    // Changes how video is decoded (automatic, hardware or software) and restarts every
+    // camera's decoder at the moment shown.
+    async setDecoding(choice) {
+      decoding = ACCELERATION[choice] ? choice : 'automatic';
+      await Promise.all(tiles.map(tile => tile.chooseDecoder()));
+      if (active) seek(nowMs);
+      onChange();
+    },
+
     setSpeed(value) {
       speed = value;
       if (playing) anchor = { wall: performance.now(), time: nowMs };
@@ -346,12 +381,14 @@ const Viewer = (() => {
     report() {
       return tiles.map(tile => ({
         camera: tile.info.label, frames: tile.times.length, fed: tile.next, shown: tile.shown, waiting: tile.queue.length, problem: tile.problem,
+        asked: tile.config && (tile.config.hardwareAcceleration || 'no-preference'), fellBack: tile.fellBack,
       }));
     },
 
     get state() {
       const showing = tiles.filter(tile => tile.visible && tile.current).length;
-      return { startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing };
+      const fellBack = tiles.filter(tile => tile.fellBack).length;
+      return { startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing, decoding, fellBack };
     },
   };
 })();

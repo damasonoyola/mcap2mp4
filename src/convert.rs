@@ -955,10 +955,10 @@ mod tests {
     fn manifest_lists_videos_and_problems() {
         let rows = [
             Row {
-                camera: "camera2_thermal".into(),
+                camera: "left_thermal".into(),
                 start: Some(1_767_323_045_000_000_000),
                 end: Some(1_767_323_104_500_000_000),
-                file_name: "camera2_thermal_2026-01-02T03-04-05Z.mp4".into(),
+                file_name: "left_thermal_2026-01-02T03-04-05Z.mp4".into(),
                 status: "OK (a source file was cut off)".into(),
             },
             Row {
@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(
             manifest_text(&rows),
             "Camera,Start UTC,End UTC,Duration,Filename,Status\n\
-             camera2_thermal,2026-01-02 03:04:05,2026-01-02 03:05:04,59.5s,camera2_thermal_2026-01-02T03-04-05Z.mp4,OK (a source file was cut off)\n\
+             left_thermal,2026-01-02 03:04:05,2026-01-02 03:05:04,59.5s,left_thermal_2026-01-02T03-04-05Z.mp4,OK (a source file was cut off)\n\
              ,,,,,\"EMPTY - a,b has \"\"no\"\" video\"\n"
         );
     }

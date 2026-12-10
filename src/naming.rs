@@ -38,7 +38,7 @@ pub fn camera_label(topic: &str) -> &str {
     topic.strip_suffix("_video").unwrap_or(topic)
 }
 
-/// `camera10_2026-07-06T19:27:55.447338732+00:00.mcap` -> `camera10_2026-07-06T19-27-55Z`
+/// `front_2025-01-02T03:04:05.123456789+00:00.mcap` -> `front_2025-01-02T03-04-05Z`
 ///
 /// The time in a recording's file name is UTC. Fractions of a second and the offset are
 /// dropped. A name that does not follow the pattern is only made file-name safe.
@@ -88,16 +88,16 @@ mod tests {
     #[test]
     fn recording_name_becomes_a_portable_utc_name() {
         assert_eq!(
-            output_base("camera10_2026-07-06T19:27:55.447338732+00:00.mcap"),
-            "camera10_2026-07-06T19-27-55Z"
+            output_base("front_2025-01-02T03:04:05.123456789+00:00.mcap"),
+            "front_2025-01-02T03-04-05Z"
         );
     }
 
     #[test]
     fn copies_with_replaced_colons_are_recognised() {
         assert_eq!(
-            output_base("camera7_2026-08-24T03_46_32.524104617+00_00.mcap"),
-            "camera7_2026-08-24T03-46-32Z"
+            output_base("rear_2025-06-07T08_09_10.987654321+00_00.mcap"),
+            "rear_2025-06-07T08-09-10Z"
         );
     }
 
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn camera_label_drops_the_video_ending() {
-        assert_eq!(camera_label("camera2_thermal_video"), "camera2_thermal");
+        assert_eq!(camera_label("left_thermal_video"), "left_thermal");
         assert_eq!(camera_label("front"), "front");
     }
 }

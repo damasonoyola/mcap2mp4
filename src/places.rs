@@ -9,12 +9,30 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// How the viewer decodes video for playback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decoding {
+    /// The graphics card or the chip's video decoder.
+    Hardware,
+    /// The processor only.
+    Software,
+    /// The system decides: its video hardware when it can, the processor otherwise.
+    // Last, as serde requires of the variant that catches unknown names: a settings file
+    // from a newer version may name a choice this one does not know, and that should
+    // read as automatic rather than spoil the whole file.
+    #[default]
+    #[serde(other)]
+    Automatic,
+}
+
 /// What the person has set, kept between runs.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     /// The one place everything is saved under; none means beside the recordings.
     pub save_location: Option<PathBuf>,
+    pub decoding: Decoding,
 }
 
 impl Settings {
@@ -132,6 +150,7 @@ mod tests {
         let mut places = Places {
             settings: Settings {
                 save_location: Some(PathBuf::from("/videos")),
+                ..Settings::default()
             },
             ..Places::default()
         };
@@ -152,6 +171,7 @@ mod tests {
         let mut places = Places {
             settings: Settings {
                 save_location: Some(PathBuf::from("/videos")),
+                ..Settings::default()
             },
             ..Places::default()
         };
@@ -173,9 +193,27 @@ mod tests {
 
         let settings = Settings {
             save_location: Some(PathBuf::from("/videos")),
+            decoding: Decoding::Software,
         };
         settings.store(&file).unwrap();
         assert_eq!(Settings::load(&file), settings);
+
+        // A file written before a setting existed, or naming a choice this version does
+        // not know, keeps everything it does understand.
+        std::fs::write(&file, br#"{ "saveLocation": "/videos" }"#).unwrap();
+        assert_eq!(Settings::load(&file).decoding, Decoding::Automatic);
+        std::fs::write(
+            &file,
+            br#"{ "saveLocation": "/videos", "decoding": "quantum" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(&file),
+            Settings {
+                save_location: Some(PathBuf::from("/videos")),
+                decoding: Decoding::Automatic
+            }
+        );
 
         std::fs::write(&file, b"{ not json").unwrap();
         assert_eq!(Settings::load(&file), Settings::default());

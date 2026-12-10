@@ -2,7 +2,7 @@
 
 Usage: check_mp4.py READER.py VIDEO.mp4 SOURCE.mcap [SOURCE.mcap ...]
 
-READER.py is the reference Python reader (see reference_dump.py). The sources are given in
+READER.py is the reference Python reader: `tools/mcap_reader.py` (see reference_dump.py). The sources are given in
 the order they were joined. The check is written separately from the converter, in another
 language, so a mistake in one is unlikely to be repeated in the other. It confirms that:
 

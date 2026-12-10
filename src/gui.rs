@@ -3,7 +3,7 @@
 
 use crate::convert::{self, Cancelled, Event, Options};
 use crate::library::Library;
-use crate::places::{Places, Settings};
+use crate::places::{Decoding, Places, Settings};
 use crate::timeutil;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -58,11 +58,12 @@ struct Start {
     /// Developer aids for looking at states that otherwise need clicks or another system:
     /// MCAP2MP4_CONVERT=1 converts as soon as the recordings are read, MCAP2MP4_SHOW opens
     /// a sheet (options, about) or the viewer (view), MCAP2MP4_AT jumps the viewer that
-    /// many seconds in, MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another
+    /// many seconds in, MCAP2MP4_DECODING tries a decoding choice without saving it, MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another
     /// system's look (macos, windows, linux).
     convert: bool,
     show: Option<String>,
     at: Option<f64>,
+    decoding: Option<String>,
     scheme: Option<String>,
     os: Option<String>,
 }
@@ -165,6 +166,7 @@ fn start(session: State<Session>) -> Start {
         inputs: session.initial.iter().map(|p| text(p)).collect(),
         convert: std::env::var_os("MCAP2MP4_CONVERT").is_some(),
         show: std::env::var("MCAP2MP4_SHOW").ok(),
+        decoding: std::env::var("MCAP2MP4_DECODING").ok(),
         at: std::env::var("MCAP2MP4_AT")
             .ok()
             .and_then(|seconds| seconds.parse().ok()),
@@ -523,11 +525,13 @@ fn use_default_out_dir(session: State<Session>) -> OutDirView {
 struct SettingsView {
     /// The one place everything is saved under; none means beside the recordings.
     save_location: Option<String>,
+    decoding: Decoding,
 }
 
 fn settings_view(settings: &Settings) -> SettingsView {
     SettingsView {
         save_location: settings.save_location.as_deref().map(text),
+        decoding: settings.decoding,
     }
 }
 
@@ -550,6 +554,16 @@ fn choose_save_location(
         settings.save_location = Some(folder)
     })
     .map(Some)
+}
+
+/// Sets how the viewer decodes video, and remembers it.
+#[tauri::command]
+fn set_decoding(
+    app: tauri::AppHandle,
+    session: State<Session>,
+    decoding: Decoding,
+) -> Result<SettingsView, String> {
+    change_settings(&app, &session, |settings| settings.decoding = decoding)
 }
 
 /// Goes back to saving beside the recordings.
@@ -734,6 +748,7 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
             settings,
             choose_save_location,
             clear_save_location,
+            set_decoding,
             cancel,
             reveal,
             about,

@@ -191,12 +191,13 @@ function setTab(tab) {
 }
 
 // Decodes one keyframe with the web view's own decoder, which is closed when done.
-function decodePicture(codec, data) {
+async function decodePicture(codec, data) {
+  const { config } = await Viewer.decoderConfig(codec);
   return new Promise((resolve, reject) => {
     const decoder = new VideoDecoder({ output: resolve, error: reject });
     const finish = () => { if (decoder.state !== 'closed') decoder.close(); };
     try {
-      decoder.configure({ codec, optimizeForLatency: true });
+      decoder.configure(config);
       decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data }));
     } catch (problem) {
       finish();
@@ -561,7 +562,27 @@ function showSettings(settings) {
   $('save-beside').checked = !place;
   $('save-place').checked = Boolean(place);
   $('save-location').textContent = place || 'No folder chosen yet';
+  for (const choice of document.querySelectorAll('input[name="decoding"]')) choice.checked = choice.value === settings.decoding;
+  showDecodingNote();
   $('settings-problem').hidden = true;
+}
+
+// Says so when this computer could not do what was chosen for every camera.
+function showDecodingNote() {
+  const { fellBack, decoding } = Viewer.state;
+  $('decoding-note').hidden = fellBack === 0;
+  $('decoding-note').textContent = `This computer cannot use ${decoding} decoding for ${plural(fellBack, 'camera', 'cameras')}, so ${fellBack === 1 ? 'it plays' : 'they play'} automatically.`;
+}
+
+async function changeDecoding(choice) {
+  try {
+    const settings = await invoke('set_decoding', { decoding: choice });
+    await Viewer.setDecoding(settings.decoding);
+    showSettings(settings);
+  } catch (problem) {
+    $('settings-problem').textContent = `That could not be saved: ${problem}.`;
+    $('settings-problem').hidden = false;
+  }
 }
 
 async function changeSaveLocation(command) {
@@ -665,6 +686,7 @@ $('save-beside').onchange = () => changeSaveLocation('clear_save_location');
 $('save-place').onchange = () => changeSaveLocation('choose_save_location');
 $('choose-location').onclick = () => changeSaveLocation('choose_save_location');
 listen('open-settings', openSettings);
+for (const choice of document.querySelectorAll('input[name="decoding"]')) choice.onchange = () => changeDecoding(choice.value);
 $('open-options').onclick = openOptions;
 $('options').addEventListener('input', syncOptions);
 $('about').onclick = openAbout;
@@ -687,6 +709,8 @@ render();
 invoke('start').then(async start => {
   if (start.os) document.documentElement.dataset.os = start.os;
   if (start.scheme) document.documentElement.dataset.scheme = start.scheme;
+  // The saved choice of decoding applies before anything is opened.
+  await Viewer.setDecoding(start.decoding || (await invoke('settings')).decoding);
   if (start.inputs.length) await addInputs(start.inputs);
   if (start.convert && state.scan) await convert();
   if (start.show === 'options' && state.scan) openOptions();

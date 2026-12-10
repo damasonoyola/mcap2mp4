@@ -4,6 +4,7 @@ Usage: reference_dump.py READER.py OUT_DIR FILE.mcap [FILE.mcap ...]
 
 READER.py is a Python module with an `extract_frames(path)` function that returns
 (frames, codec, truncated, error), where frames is a list of (log_time_ns, bytes).
+`tools/mcap_reader.py` is one; any other reader with that function can be compared too.
 
 Writes OUT_DIR/<file name>.frames.txt, one line per video frame in file order:
     <log_time_ns> <sha256 of the frame bytes>
