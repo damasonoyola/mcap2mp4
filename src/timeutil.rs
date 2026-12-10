@@ -1,0 +1,76 @@
+//! Times are nanoseconds since 1970 UTC, as recorded in the MCAP.
+
+use anyhow::{bail, Result};
+use chrono::{DateTime, NaiveDateTime};
+
+fn utc(ns: u64) -> DateTime<chrono::Utc> {
+    DateTime::from_timestamp((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+        .unwrap_or_default()
+}
+
+/// `2026-01-02 03:04:05`, for the manifest and messages.
+pub fn display(ns: u64) -> String {
+    utc(ns).format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// `2026-01-02T03-04-05Z`, for file names.
+pub fn for_file_name(ns: u64) -> String {
+    utc(ns).format("%Y-%m-%dT%H-%M-%SZ").to_string()
+}
+
+/// Reads a time typed by a person. Without an offset it is taken as UTC.
+pub fn parse(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let seconds = if let Ok(t) = DateTime::parse_from_rfc3339(text) {
+        t.timestamp()
+    } else {
+        let formats = [
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%d %H:%M",
+            "%Y-%m-%dT%H:%M",
+        ];
+        match formats
+            .iter()
+            .find_map(|f| NaiveDateTime::parse_from_str(text, f).ok())
+        {
+            Some(t) => t.and_utc().timestamp(),
+            None => bail!("cannot read the time {text:?}; write it like 2026-01-02 03:04:05 (UTC)"),
+        }
+    };
+    if seconds < 0 {
+        bail!("the time {text:?} is before 1970");
+    }
+    Ok(seconds as u64 * 1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_utc() {
+        let ns = 1_767_323_045_546_532_999;
+        assert_eq!(display(ns), "2026-01-02 03:04:05");
+        assert_eq!(for_file_name(ns), "2026-01-02T03-04-05Z");
+    }
+
+    #[test]
+    fn parses_the_forms_people_type() {
+        let expected = 1_767_323_045_000_000_000;
+        for text in [
+            "2026-01-02 03:04:05",
+            "2026-01-02T03:04:05",
+            "2026-01-02T03:04:05Z",
+            "2026-01-01T22:04:05-05:00",
+        ] {
+            assert_eq!(parse(text).unwrap(), expected, "{text}");
+        }
+        assert_eq!(parse("2026-01-02 03:04").unwrap(), expected - 5_000_000_000);
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_time() {
+        assert!(parse("yesterday").is_err());
+    }
+}

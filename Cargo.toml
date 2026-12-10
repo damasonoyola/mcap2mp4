@@ -1,0 +1,29 @@
+[package]
+name = "mcap2mp4"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Turns camera recordings (MCAP with H.264 video) into MP4 files without re-encoding"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+enumset = "1"
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
+foxglove-protos = "0.2.1"
+mcap = "0.26"
+memmap2 = "0.9"
+protobuf = "3"
+sha2 = "0.10"
+
+# FFmpeg is compiled from source and linked in, LGPL parts only, with each system's own
+# hardware decoder switched on. Windows links a prebuilt FFmpeg found through FFMPEG_DIR.
+[target.'cfg(target_os = "macos")'.dependencies]
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "build", "build-videotoolbox"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "build", "build-vaapi"] }
+
+[dev-dependencies]
+tempfile = "3"

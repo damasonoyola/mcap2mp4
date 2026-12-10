@@ -1,0 +1,121 @@
+//! The little H.264 knowledge the converter needs: where the units of a frame are,
+//! which frames are keyframes, and where the stream's parameter sets are.
+//!
+//! Frames arrive in "Annex-B" form: units separated by the bytes 00 00 01.
+
+const NAL_IDR: u8 = 5;
+const NAL_SPS: u8 = 7;
+const NAL_PPS: u8 = 8;
+
+/// Iterates over the units of one Annex-B frame, without their start codes.
+pub struct NalUnits<'a> {
+    data: &'a [u8],
+    next: Option<usize>,
+}
+
+pub fn nal_units(data: &[u8]) -> NalUnits<'_> {
+    NalUnits {
+        data,
+        next: find_start_code(data, 0).map(|i| i + 3),
+    }
+}
+
+fn find_start_code(data: &[u8], from: usize) -> Option<usize> {
+    data.get(from..)?
+        .windows(3)
+        .position(|w| w == [0, 0, 1])
+        .map(|i| from + i)
+}
+
+impl<'a> Iterator for NalUnits<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let start = self.next?;
+            let end = match find_start_code(self.data, start) {
+                Some(i) => {
+                    self.next = Some(i + 3);
+                    i
+                }
+                None => {
+                    self.next = None;
+                    self.data.len()
+                }
+            };
+            // A four-byte start code (00 00 00 01) leaves its first zero on the unit before it.
+            let mut unit = &self.data[start..end];
+            while let [rest @ .., 0] = unit {
+                unit = rest;
+            }
+            if !unit.is_empty() {
+                return Some(unit);
+            }
+        }
+    }
+}
+
+fn nal_type(unit: &[u8]) -> u8 {
+    unit[0] & 0x1f
+}
+
+/// A keyframe can be decoded without any frame before it.
+pub fn is_keyframe(frame: &[u8]) -> bool {
+    nal_units(frame).any(|u| nal_type(u) == NAL_IDR)
+}
+
+/// The stream's parameter sets (SPS and PPS) from this frame, in Annex-B form, if it
+/// carries both. The MP4 header is built from them.
+pub fn parameter_sets(frame: &[u8]) -> Option<Vec<u8>> {
+    let sps = nal_units(frame).find(|u| nal_type(u) == NAL_SPS)?;
+    let pps = nal_units(frame).find(|u| nal_type(u) == NAL_PPS)?;
+    let mut out = Vec::with_capacity(sps.len() + pps.len() + 8);
+    for unit in [sps, pps] {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(unit);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_units_on_three_and_four_byte_start_codes() {
+        let frame = [
+            0, 0, 0, 1, 0x67, 0xaa, 0, 0, 1, 0x68, 0xbb, 0, 0, 0, 1, 0x65, 0xcc, 0xdd,
+        ];
+        let units: Vec<&[u8]> = nal_units(&frame).collect();
+        assert_eq!(
+            units,
+            vec![
+                &[0x67, 0xaa][..],
+                &[0x68, 0xbb][..],
+                &[0x65, 0xcc, 0xdd][..]
+            ]
+        );
+    }
+
+    #[test]
+    fn no_start_code_means_no_units() {
+        assert_eq!(nal_units(&[1, 2, 3, 4]).count(), 0);
+        assert_eq!(nal_units(&[]).count(), 0);
+    }
+
+    #[test]
+    fn keyframe_is_a_frame_with_an_idr_unit() {
+        assert!(is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x65, 9]));
+        assert!(!is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x41, 9]));
+    }
+
+    #[test]
+    fn parameter_sets_need_both_sps_and_pps() {
+        let both = [0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 4];
+        assert_eq!(
+            parameter_sets(&both).unwrap(),
+            vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3]
+        );
+        assert!(parameter_sets(&[0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x65, 4]).is_none());
+    }
+}

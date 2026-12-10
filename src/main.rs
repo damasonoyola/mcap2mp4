@@ -1,0 +1,180 @@
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use mcap2mp4::convert::{self, Options};
+use mcap2mp4::{naming, reader, timeutil};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Parser)]
+#[command(
+    name = "mcap2mp4",
+    version,
+    about = "Turns camera recordings (.mcap) into .mp4 videos"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Convert recordings to MP4, one video per camera
+    Convert {
+        /// Recordings, or folders that contain them
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Folder for the videos [default: an "mp4" folder next to the first input]
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Write one video per recording file instead of joining each camera's files
+        #[arg(long)]
+        separate: bool,
+        /// Keep only video from this time on (UTC), e.g. "2026-01-02 03:04:05"
+        #[arg(long)]
+        start: Option<String>,
+        /// Keep only video up to this time (UTC)
+        #[arg(long)]
+        end: Option<String>,
+        /// Start a new file before a video passes this size, e.g. 1 for chat uploads
+        #[arg(long, value_name = "GB")]
+        split_gb: Option<f64>,
+    },
+    /// List the cameras in recordings
+    Info {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+    /// Print every video frame's time and SHA-256, for checking against another reader
+    #[command(hide = true)]
+    Frames { input: PathBuf },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("mcap2mp4: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    mcap2mp4::init()?;
+    match cli.command {
+        Command::Convert {
+            inputs,
+            out,
+            separate,
+            start,
+            end,
+            split_gb,
+        } => {
+            let out_dir = out.unwrap_or_else(|| {
+                let first = &inputs[0];
+                let base = if first.is_dir() {
+                    first.as_path()
+                } else {
+                    first.parent().unwrap_or(first)
+                };
+                base.join("mp4")
+            });
+            let split_bytes = match split_gb {
+                Some(gb) if gb > 0.0 => {
+                    // The MP4's own index adds a little on top of the video, so aim lower.
+                    Some((gb * 1e9 * 0.98) as u64)
+                }
+                Some(_) => bail!("--split-gb must be more than 0"),
+                None => None,
+            };
+            let options = Options {
+                out_dir,
+                join: !separate,
+                start: start.as_deref().map(timeutil::parse).transpose()?,
+                end: end.as_deref().map(timeutil::parse).transpose()?,
+                split_bytes,
+            };
+            let summary = convert::convert(
+                &inputs,
+                &options,
+                &mut |line| println!("{line}"),
+                &AtomicBool::new(false),
+            )?;
+            Ok(if summary.failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Info { inputs } => {
+            for path in convert::find_recordings(&inputs)? {
+                info(&path);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Frames { input } => {
+            let mut out = std::io::stdout().lock();
+            reader::read_video(&input, |frame| {
+                let hash: String = Sha256::digest(frame.data)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                writeln!(out, "{} {hash}", frame.log_time)?;
+                Ok(())
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+struct CameraInfo {
+    format: String,
+    frames: u64,
+    first: u64,
+    last: u64,
+}
+
+fn info(path: &std::path::Path) {
+    let mut cameras: BTreeMap<String, CameraInfo> = BTreeMap::new();
+    let read = reader::read_video(path, |frame| {
+        let camera = cameras
+            .entry(naming::camera_label(frame.topic).to_string())
+            .or_insert_with(|| CameraInfo {
+                format: frame.format.to_string(),
+                frames: 0,
+                first: frame.log_time,
+                last: frame.log_time,
+            });
+        camera.frames += 1;
+        camera.last = frame.log_time;
+        Ok(())
+    });
+    println!("{}", path.display());
+    match read {
+        Err(e) => println!("  cannot be read: {e:#}"),
+        Ok(read) => {
+            if cameras.is_empty() {
+                println!("  no camera video in this file");
+            }
+            for (label, c) in &cameras {
+                println!(
+                    "  {label}: {} frames, {}, {} to {} UTC ({:.1}s)",
+                    c.frames,
+                    c.format,
+                    timeutil::display(c.first),
+                    timeutil::display(c.last),
+                    (c.last - c.first) as f64 / 1e9
+                );
+            }
+            if let Some(reason) = read.cut_off {
+                println!(
+                    "  the file is cut off ({reason}); all complete frames before the cut are kept"
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      # One system failing should not hide the result on the others.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      # FFmpeg is compiled from source on Linux and macOS. These are what that build needs:
+      # clang for the Rust bindings, libva for hardware decoding, nasm for the x86 code.
+      - name: Build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config libva-dev nasm
+
+      # Compiling FFmpeg from source on Windows needs a second toolchain, so a prebuilt
+      # LGPL build is linked instead. "latest" moves; pin a dated build before a release.
+      - name: FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath C:\ffmpeg
+          $dir = (Get-ChildItem C:\ffmpeg -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$dir" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      # Tests that need no video. Tests on real recordings are run locally; recordings
+      # never go into the repository.
+      - name: Tests
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Program starts
+        run: ./target/release/mcap2mp4 --help
+
+      - name: Collect the program
+        run: |
+          mkdir dist
+          cp target/release/mcap2mp4${{ runner.os == 'Windows' && '.exe' || '' }} dist/
+          if [ "$RUNNER_OS" = "Windows" ]; then cp "$FFMPEG_DIR"/bin/*.dll dist/; fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mcap2mp4-${{ runner.os }}
+          path: dist/
