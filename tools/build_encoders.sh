@@ -123,7 +123,7 @@ else
     (cd "$build/x264" && "$src/x264/configure" --prefix="$prefix" --libdir="$prefix/lib" \
         --enable-static --enable-pic --disable-cli >configure.log 2>&1 \
         && make -j"$jobs" >make.log 2>&1 && make install >install.log 2>&1) \
-        || { echo "x264 failed; see $build/x264/*.log" >&2; exit 1; }
+        || { echo "x264 failed; the end of its logs:" >&2; tail -n 40 "$build"/x264/*.log >&2; exit 1; }
     fix_pc x264 ""
     rm -f "$prefix"/.built-x264-*
     touch "$stamp264"
@@ -146,6 +146,14 @@ else
         echo "x265 tag $X265_TAG points to $(git -C "$src/x265" rev-parse HEAD), expected $X265_COMMIT" >&2
         exit 1
     fi
+    # x265 4.1 sets two CMake policies to their old behaviour, which CMake 4 refuses. With
+    # the new behaviour CMake calls Apple's compiler AppleClang, so x265's check for Clang
+    # is widened to keep treating it as Clang. Safe to repeat on an already changed file.
+    sed -i.orig \
+        -e '/cmake_policy(SET CMP0025 OLD)/d' \
+        -e '/cmake_policy(SET CMP0054 OLD)/d' \
+        -e 's/${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang"/${CMAKE_CXX_COMPILER_ID} MATCHES "Clang"/' \
+        "$src/x265/source/CMakeLists.txt"
     log "x265: building (static, 8-bit only, no command line tool)"
     rm -rf "$build/x265"
     # 8-bit only: the source video is 8-bit H.264, and the 10- and 12-bit builds would
@@ -158,7 +166,7 @@ else
         >"$build/x265.configure.log" 2>&1 \
         && cmake --build "$build/x265" -j "$jobs" >"$build/x265.make.log" 2>&1 \
         && cmake --install "$build/x265" >"$build/x265.install.log" 2>&1) \
-        || { echo "x265 failed; see $build/x265*.log" >&2; exit 1; }
+        || { echo "x265 failed; the end of its logs:" >&2; tail -n 40 "$build"/x265.*.log >&2; exit 1; }
     fix_pc x265 "$cxxlib"
     rm -f "$prefix"/.built-x265-*
     touch "$stamp265"
