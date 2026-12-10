@@ -61,8 +61,8 @@ impl Reencoder {
         settings: Reencode,
         threads: usize,
     ) -> Result<Self> {
-        let codec =
-            ff::decoder::find(ff::codec::Id::H264).context("this build has no H.264 decoder")?;
+        let codec = ff::decoder::find(info.format.codec_id())
+            .with_context(|| format!("this build has no {} decoder", info.format.label()))?;
         let mut context = ff::codec::context::Context::new_with_codec(codec);
         // A keyframe without its parameter sets can still be decoded from these.
         context.set_extradata(Some(parameter_sets));

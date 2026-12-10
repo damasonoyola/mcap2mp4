@@ -15,6 +15,7 @@ pub mod quality;
 pub mod reader;
 pub mod reencode;
 pub mod timeutil;
+pub mod video;
 
 /// Call once before using the engine.
 pub fn init() -> anyhow::Result<()> {

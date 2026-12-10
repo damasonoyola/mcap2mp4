@@ -5,7 +5,8 @@ use crate::encode::Reencoder;
 use crate::mp4out::{self, Mp4Writer, VideoInfo};
 use crate::reader::{self, Frame};
 use crate::reencode::Reencode;
-use crate::{h264, naming, timeutil};
+use crate::video::Format;
+use crate::{naming, timeutil};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -242,7 +243,7 @@ pub fn find_recordings(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 /// tests substitute a recorder, because a real writer needs real video to probe.
 trait Backend {
     /// Reads the picture size from one keyframe.
-    fn probe(&self, keyframe: &[u8]) -> Result<VideoInfo>;
+    fn probe(&self, format: Format, keyframe: &[u8]) -> Result<VideoInfo>;
     /// Starts a file at `path`; `start` is when its first frame was recorded.
     fn create(
         &self,
@@ -287,8 +288,8 @@ struct Ffmpeg {
 }
 
 impl Backend for Ffmpeg {
-    fn probe(&self, keyframe: &[u8]) -> Result<VideoInfo> {
-        mp4out::probe(keyframe)
+    fn probe(&self, format: Format, keyframe: &[u8]) -> Result<VideoInfo> {
+        mp4out::probe(format, keyframe)
     }
 
     fn create(
@@ -849,6 +850,8 @@ struct Track {
     label: String,
     /// Makes this track's temporary file names unique within a run.
     id: usize,
+    /// The camera's video format, from its first frame.
+    format: Option<Format>,
     setup: Option<(Vec<u8>, VideoInfo)>,
     current: Option<Part>,
     parts: Vec<Part>,
@@ -887,6 +890,7 @@ impl Track {
             writer: None,
             label,
             id,
+            format: None,
             setup: None,
             current: None,
             parts: Vec::new(),
@@ -927,10 +931,16 @@ impl Track {
     /// A fresh track for the same camera, for the recording that follows a break.
     fn successor(&self, id: usize) -> Self {
         Self {
+            format: self.format,
             setup: self.setup.clone(),
             problem: self.problem.clone(),
             ..Self::with_label(self.label.clone(), id)
         }
+    }
+
+    /// The camera's format; known once `feed` has taken a frame.
+    fn format(&self) -> Format {
+        self.format.expect("feed sets the format before using it")
     }
 
     fn feed(&mut self, backend: &dyn Backend, options: &Options, frame: &Frame) -> Result<()> {
@@ -938,14 +948,28 @@ impl Track {
         if self.problem.is_some() {
             return Ok(());
         }
-        if !matches!(frame.format, "h264" | "avc") {
-            let format = if frame.format.is_empty() {
+        let Some(format) = Format::from_name(frame.format) else {
+            let name = if frame.format.is_empty() {
                 "unnamed"
             } else {
                 frame.format
             };
-            self.problem = Some(format!("{format} video is not supported, only H.264"));
+            self.problem = Some(format!(
+                "{name} video is not supported, only H.264 and H.265"
+            ));
             return Ok(());
+        };
+        match self.format {
+            None => self.format = Some(format),
+            Some(known) if known != format => {
+                self.problem = Some(format!(
+                    "the camera changed from {} to {} video",
+                    known.label(),
+                    format.label()
+                ));
+                return Ok(());
+            }
+            Some(_) => {}
         }
         if options.end.is_some_and(|end| frame.log_time > end) {
             return Ok(());
@@ -958,7 +982,7 @@ impl Track {
         // the keyframe before it, so the video starts with those: just before the start
         // asked for, never after it.
         let run_up = std::mem::take(&mut self.run_up);
-        if !h264::is_keyframe(frame.data) {
+        if !format.is_keyframe(frame.data) {
             for (log_time, data) in run_up {
                 self.write(backend, options, log_time, &data)?;
                 if self.problem.is_some() {
@@ -972,7 +996,7 @@ impl Track {
     /// Remembers the frames since the last keyframe while the start of the range has not
     /// been reached.
     fn keep_run_up(&mut self, frame: &Frame) {
-        if h264::is_keyframe(frame.data) {
+        if self.format().is_keyframe(frame.data) {
             self.run_up.clear();
         } else if self.run_up.is_empty() || self.run_up.len() >= MAX_RUN_UP_FRAMES {
             // No keyframe to start from, or a stream that goes very long without one:
@@ -1019,12 +1043,13 @@ impl Track {
             return Ok(());
         };
 
-        let keyframe = h264::is_keyframe(data);
+        let format = self.format();
+        let keyframe = format.is_keyframe(data);
         if keyframe {
-            if let Some(parameter_sets) = h264::parameter_sets(data) {
+            if let Some(parameter_sets) = format.parameter_sets(data) {
                 let known = self.setup.as_ref().map(|(sets, _)| sets);
                 if known != Some(&parameter_sets) {
-                    let info = match backend.probe(data) {
+                    let info = match backend.probe(format, data) {
                         Ok(info) if info.reorders_frames => {
                             self.problem =
                                 Some("video with reordered frames is not supported".to_string());
@@ -1949,10 +1974,11 @@ mod tests {
     }
 
     impl Backend for Recorder {
-        fn probe(&self, keyframe: &[u8]) -> Result<VideoInfo> {
-            let sets = h264::parameter_sets(keyframe).unwrap();
+        fn probe(&self, format: Format, keyframe: &[u8]) -> Result<VideoInfo> {
+            let sets = format.parameter_sets(keyframe).unwrap();
             let width = sets[5];
             Ok(VideoInfo {
+                format,
                 width: u32::from(width),
                 height: 1,
                 reorders_frames: width == REORDERING,

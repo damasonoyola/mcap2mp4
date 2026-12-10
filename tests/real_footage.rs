@@ -15,6 +15,7 @@ use mcap2mp4::convert::{self, Options};
 use mcap2mp4::library::Library;
 use mcap2mp4::mp4in::read_mp4;
 use mcap2mp4::mp4out::{self, Mp4Writer};
+use mcap2mp4::video::Format;
 use mcap2mp4::{h264, reader};
 use protobuf::Message as _;
 use std::collections::BTreeMap;
@@ -108,7 +109,7 @@ fn video_larger_than_4_gb_reads_back_frame_for_frame() {
     let mut writer = Mp4Writer::create(
         &path,
         &h264::parameter_sets(&frames[0]).unwrap(),
-        &mp4out::probe(&frames[0]).unwrap(),
+        &mp4out::probe(Format::H264, &frames[0]).unwrap(),
         0,
     )
     .unwrap();
@@ -260,7 +261,7 @@ fn mp4_reads_back_what_was_written() {
     let mut writer = Mp4Writer::create(
         &path,
         &h264::parameter_sets(&source[0].1).unwrap(),
-        &mp4out::probe(&source[0].1).unwrap(),
+        &mp4out::probe(Format::H264, &source[0].1).unwrap(),
         start,
     )
     .unwrap();
@@ -320,7 +321,7 @@ fn an_mp4_opens_as_a_camera_with_the_frames_it_was_written_from() {
     let mut writer = Mp4Writer::create(
         &path,
         &h264::parameter_sets(&source[0]).unwrap(),
-        &mp4out::probe(&source[0]).unwrap(),
+        &mp4out::probe(Format::H264, &source[0]).unwrap(),
         times[0],
     )
     .unwrap();

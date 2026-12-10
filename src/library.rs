@@ -3,7 +3,8 @@
 
 use crate::convert::{require_media, scan_media};
 use crate::mp4in::{self, Layout};
-use crate::{h264, naming, reader};
+use crate::video::Format;
+use crate::{naming, reader};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -156,9 +157,12 @@ impl Library {
                     camera.files += 1;
                 }
                 camera.bytes += frame.data.len() as u64;
-                let keyframe = h264::is_keyframe(frame.data);
+                // A format that cannot be played has no keyframes and no codec, so the
+                // viewer says the camera cannot be played.
+                let format = Format::from_name(frame.format);
+                let keyframe = format.is_some_and(|f| f.is_keyframe(frame.data));
                 if camera.first_picture.is_none() && keyframe {
-                    if let Some(codec) = h264::codec_string(frame.data) {
+                    if let Some(codec) = format.and_then(|f| f.codec_string(frame.data)) {
                         camera.codec = Some(codec);
                         camera.first_picture = Some(camera.frames.len());
                     }

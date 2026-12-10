@@ -1,9 +1,10 @@
-//! Writes H.264 frames into an MP4 file with FFmpeg, without re-encoding them.
+//! Writes H.264 or H.265 frames into an MP4 file with FFmpeg, without re-encoding them.
 //!
 //! Frames go to disk as they arrive, so memory use does not grow with the video's length,
 //! and FFmpeg switches to 64-bit sizes by itself when a file passes 4 GB.
 
 use crate::timeutil;
+use crate::video::Format;
 use anyhow::{bail, Context, Result};
 use ffmpeg_next as ff;
 use ffmpeg_next::ffi;
@@ -42,6 +43,7 @@ pub fn start_of(metadata: &ff::DictionaryRef) -> Option<u64> {
 }
 #[derive(Clone)]
 pub struct VideoInfo {
+    pub format: Format,
     pub width: u32,
     pub height: u32,
     /// The stream reorders frames. Recorded times are in arrival order, so such a stream
@@ -51,9 +53,9 @@ pub struct VideoInfo {
 }
 
 /// Decodes one keyframe to learn the picture size, which the MP4 header must state.
-pub fn probe(keyframe: &[u8]) -> Result<VideoInfo> {
-    let codec =
-        ff::decoder::find(ff::codec::Id::H264).context("this build has no H.264 decoder")?;
+pub fn probe(format: Format, keyframe: &[u8]) -> Result<VideoInfo> {
+    let codec = ff::decoder::find(format.codec_id())
+        .with_context(|| format!("this build has no {} decoder", format.label()))?;
     let mut decoder = ff::codec::context::Context::new_with_codec(codec)
         .decoder()
         .video()?;
@@ -67,6 +69,7 @@ pub fn probe(keyframe: &[u8]) -> Result<VideoInfo> {
         bail!("could not read the picture size from the video");
     }
     Ok(VideoInfo {
+        format,
         width,
         height,
         reorders_frames: decoder.has_b_frames(),
@@ -94,7 +97,7 @@ pub struct Mp4Writer {
 }
 
 impl Mp4Writer {
-    /// `parameter_sets` is the stream's SPS and PPS in Annex-B form. `start` is when the
+    /// `parameter_sets` is the stream's parameter sets in Annex-B form. `start` is when the
     /// first frame was recorded (nanoseconds since 1970 UTC); it goes into the file's
     /// `creation_time`. An MP4 header holds whole seconds only, so the sub-second part of
     /// `start` is lost and a reader gets the start rounded down to the second.
@@ -116,7 +119,8 @@ impl Mp4Writer {
             unsafe {
                 let par = (*stream.as_mut_ptr()).codecpar;
                 (*par).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
-                (*par).codec_id = ffi::AVCodecID::AV_CODEC_ID_H264;
+                (*par).codec_id = info.format.codec_id().into();
+                (*par).codec_tag = u32::from_le_bytes(info.format.tag());
                 (*par).width = info.width as i32;
                 (*par).height = info.height as i32;
                 let padded = parameter_sets.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;

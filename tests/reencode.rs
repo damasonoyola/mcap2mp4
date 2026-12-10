@@ -20,8 +20,17 @@ const HEIGHT: u32 = 120;
 /// `count` H.264 frames as a camera sends them: Annex-B, no reordering, a keyframe with its
 /// parameter sets every `gop` frames. `noise` makes them hard to compress.
 fn camera_frames(count: usize, gop: u32, noise: bool) -> Vec<Vec<u8>> {
+    camera_frames_with("libx264", count, gop, noise)
+}
+
+/// Like a camera that records H.265: no reordered frames, parameter sets on every keyframe.
+fn h265_camera_frames(count: usize, gop: u32) -> Vec<Vec<u8>> {
+    camera_frames_with("libx265", count, gop, false)
+}
+
+fn camera_frames_with(encoder: &str, count: usize, gop: u32, noise: bool) -> Vec<Vec<u8>> {
     mcap2mp4::init().unwrap();
-    let codec = ff::encoder::find_by_name("libx264").unwrap();
+    let codec = ff::encoder::find_by_name(encoder).unwrap();
     let mut context = ff::codec::context::Context::new_with_codec(codec)
         .encoder()
         .video()
@@ -35,6 +44,9 @@ fn camera_frames(count: usize, gop: u32, noise: bool) -> Vec<Vec<u8>> {
     let mut options = ff::Dictionary::new();
     options.set("preset", "ultrafast");
     options.set("crf", "18");
+    if encoder == "libx265" {
+        options.set("x265-params", "bframes=0:repeat-headers=1:log-level=error");
+    }
     let mut encoder = context.open_as_with(codec, options).unwrap();
     let mut frames = Vec::new();
     let mut seed = 1u32;
@@ -69,6 +81,11 @@ fn camera_frames(count: usize, gop: u32, noise: bool) -> Vec<Vec<u8>> {
 }
 
 fn write_recording(path: &Path, frames: &[(u64, Vec<u8>)]) {
+    write_recording_as(path, frames, "h264");
+}
+
+/// A recording whose video messages name `format` (`h264`, `h265`).
+fn write_recording_as(path: &Path, frames: &[(u64, Vec<u8>)], format: &str) {
     let mut writer = mcap::Writer::new(std::fs::File::create(path).unwrap()).unwrap();
     let schema = writer
         .add_schema("foxglove.CompressedVideo", "protobuf", &[])
@@ -79,7 +96,7 @@ fn write_recording(path: &Path, frames: &[(u64, Vec<u8>)]) {
     for (sequence, (time, data)) in frames.iter().enumerate() {
         let message = CompressedVideo {
             data: data.clone(),
-            format: "h264".into(),
+            format: format.into(),
             ..Default::default()
         };
         let header = MessageHeader {
@@ -735,4 +752,74 @@ fn a_video_harder_than_its_sample_is_checked_whole_and_kept_at_the_quality() {
         );
     }
     assert_eq!(file_names(&dir.path().join("measured")).len(), 2);
+}
+
+#[test]
+fn h265_recordings_are_copied_played_and_reencoded() {
+    // A camera that records H.265, 10 frames a second with uneven spacing.
+    let frames: Vec<_> = h265_camera_frames(40, 10)
+        .into_iter()
+        .enumerate()
+        .map(|(n, data)| {
+            (
+                T0 + n as u64 * 100_000_000 + (n as u64 % 3) * 7_000_000,
+                data,
+            )
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cam.mcap");
+    write_recording_as(&input, &frames, "h265");
+
+    // Copied as recorded: an H.265 MP4 tagged for Apple's players, every frame, each at
+    // its recorded time.
+    let copied = convert(&input, dir.path().join("copy"), None, None);
+    assert_eq!(copied.rows[0].status, "OK", "{:?}", copied.rows);
+    let copy_path = dir.path().join("copy").join(&copied.rows[0].file_name);
+    let copy = read(&copy_path);
+    assert_eq!((copy.codec, copy.tag), (ff::codec::Id::HEVC, *b"hvc1"));
+    assert_eq!((copy.width, copy.height, copy.decoded), (WIDTH, HEIGHT, 40));
+    for (n, (got, (time, _))) in copy.times.iter().zip(&frames).enumerate() {
+        assert!(got.abs_diff(time - frames[0].0) <= TICK_NS, "frame {n}");
+    }
+
+    // Played: the viewer finds the camera's keyframes and names its stream for the decoder.
+    let library = mcap2mp4::library::Library::open(
+        std::slice::from_ref(&input),
+        &mut |_, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let camera = &library.cameras[0];
+    assert_eq!(camera.format, "h265");
+    assert!(camera.codec.as_deref().unwrap().starts_with("hvc1."));
+    assert_eq!(camera.frames.iter().filter(|f| f.keyframe).count(), 4);
+
+    // Re-encoded, to either format, from H.265.
+    for (codec, id) in [
+        (Codec::H264, ff::codec::Id::H264),
+        (Codec::H265, ff::codec::Id::HEVC),
+    ] {
+        let out = dir.path().join(format!("{codec:?}"));
+        let summary = convert(&input, out.clone(), Some(settings(codec)), None);
+        let got = read(&out.join(&summary.rows[0].file_name));
+        assert_eq!((got.codec, got.decoded), (id, 40), "{codec:?}");
+    }
+}
+
+#[test]
+fn a_format_that_cannot_be_copied_is_reported() {
+    let frames: Vec<_> = camera_frames(4, 2, false)
+        .into_iter()
+        .enumerate()
+        .map(|(n, data)| (T0 + n as u64 * 100_000_000, data))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cam.mcap");
+    write_recording_as(&input, &frames, "vp9");
+    let summary = convert(&input, dir.path().join("out"), None, None);
+    assert_eq!(
+        summary.rows[0].status,
+        "FAILED - vp9 video is not supported, only H.264 and H.265"
+    );
 }
