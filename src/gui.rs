@@ -6,7 +6,9 @@ use crate::library::Library;
 use crate::timeutil;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, Response};
@@ -22,6 +24,23 @@ struct Session {
     library: Mutex<Option<Arc<Library>>>,
     /// Stops the scan or conversion under way.
     cancel: Arc<AtomicBool>,
+    /// What the page may ask to have shown in the file browser.
+    revealable: Mutex<Revealable>,
+}
+
+/// The page can name any path it likes, so only what this program made is shown.
+#[derive(Default)]
+struct Revealable {
+    /// The last conversion's videos and their folder; replaced by the next conversion.
+    result: HashSet<PathBuf>,
+    /// Pictures saved from the viewer.
+    pictures: HashSet<PathBuf>,
+}
+
+impl Revealable {
+    fn allows(&self, path: &Path) -> bool {
+        self.result.contains(path) || self.pictures.contains(path)
+    }
 }
 
 #[derive(Serialize)]
@@ -30,10 +49,12 @@ struct Start {
     inputs: Vec<String>,
     /// Developer aids for looking at states that otherwise need clicks or another system:
     /// MCAP2MP4_CONVERT=1 converts as soon as the recordings are read, MCAP2MP4_SHOW opens
-    /// a sheet (options, about), MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows
-    /// another system's look (macos, windows, linux).
+    /// a sheet (options, about) or the viewer (view), MCAP2MP4_AT jumps the viewer that
+    /// many seconds in, MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another
+    /// system's look (macos, windows, linux).
     convert: bool,
     show: Option<String>,
+    at: Option<f64>,
     scheme: Option<String>,
     os: Option<String>,
 }
@@ -70,6 +91,8 @@ struct ScanView {
     last: String,
     first_ms: f64,
     last_ms: f64,
+    /// Reading was stopped before it finished, so cameras and times may be missing.
+    stopped: bool,
 }
 
 #[derive(Deserialize)]
@@ -133,9 +156,18 @@ fn start(session: State<Session>) -> Start {
         inputs: session.initial.iter().map(|p| text(p)).collect(),
         convert: std::env::var_os("MCAP2MP4_CONVERT").is_some(),
         show: std::env::var("MCAP2MP4_SHOW").ok(),
+        at: std::env::var("MCAP2MP4_AT")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok()),
         scheme: std::env::var("MCAP2MP4_SCHEME").ok(),
         os: std::env::var("MCAP2MP4_OS").ok(),
     }
+}
+
+/// Times typed for the end of a range name a whole second; the engine keeps frames up to
+/// and including the end, so the range runs to the last nanosecond of that second.
+fn end_of_second(ns: u64) -> u64 {
+    ns.saturating_add(999_999_999)
 }
 
 /// Reads through the recordings and says which cameras they hold. Sends `scan-progress`
@@ -153,6 +185,7 @@ fn scan_recordings(
     };
     let library =
         Library::open(&inputs, &mut progress, &session.cancel).map_err(|e| format!("{e:#}"))?;
+    let stopped = session.cancel.load(Ordering::Relaxed);
     let cameras: Vec<CameraView> = library
         .cameras
         .iter()
@@ -184,6 +217,7 @@ fn scan_recordings(
         last: last.map(timeutil::display).unwrap_or_default(),
         first_ms: first.unwrap_or(0) as f64 / 1e6,
         last_ms: last.unwrap_or(0) as f64 / 1e6,
+        stopped,
     };
     *session.library.lock().unwrap() = Some(Arc::new(library));
     Ok(view)
@@ -252,26 +286,28 @@ fn convert_recordings(
                 .map_err(|e| format!("{e:#}")),
         }
     };
+    let (start, end) = (time(&request.start)?, time(&request.end)?);
+    if let (Some(start), Some(end)) = (start, end) {
+        if end <= start {
+            return Err("the end time must be after the start time".into());
+        }
+    }
     let options = Options {
         out_dir: request
             .out_dir
             .map(PathBuf::from)
             .unwrap_or_else(|| convert::default_out_dir(&inputs)),
         join: request.join,
-        start: time(&request.start)?,
-        end: time(&request.end)?,
+        start,
+        end: end.map(end_of_second),
         // The MP4's own index adds a little on top of the video, so aim lower.
         split_bytes: request
             .split_gb
             .filter(|gb| *gb > 0.0)
             .map(|gb| (gb * 1e9 * 0.98) as u64),
     };
-    if let (Some(start), Some(end)) = (options.start, options.end) {
-        if end <= start {
-            return Err("the end time must be after the start time".into());
-        }
-    }
     session.cancel.store(false, Ordering::Relaxed);
+    session.revealable.lock().unwrap().result.clear();
     let mut report = |event: Event| {
         // The window may have closed; then there is nobody left to tell.
         let _ = on_event.send(match event {
@@ -288,7 +324,7 @@ fn convert_recordings(
                 .rows
                 .into_iter()
                 .partition(|row| !row.file_name.is_empty());
-            let videos = written
+            let videos: Vec<VideoView> = written
                 .into_iter()
                 .map(|row| {
                     let path = options.out_dir.join(&row.file_name);
@@ -301,6 +337,11 @@ fn convert_recordings(
                     }
                 })
                 .collect();
+            {
+                let mut revealable = session.revealable.lock().unwrap();
+                revealable.result = videos.iter().map(|v| PathBuf::from(&v.path)).collect();
+                revealable.result.insert(options.out_dir.clone());
+            }
             let problems = failed
                 .into_iter()
                 .map(|row| {
@@ -328,35 +369,133 @@ fn convert_recordings(
     }
 }
 
+/// Saves a picture taken in the viewer. The body is the PNG; the headers say which camera
+/// it shows, the moment (milliseconds since 1970 UTC) and the videos' folder. Returns the
+/// file's path.
+#[tauri::command]
+fn save_picture(
+    session: State<Session>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(png) = request.body() else {
+        return Err("the picture did not arrive".into());
+    };
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    };
+    let camera: usize = header("camera")
+        .parse()
+        .map_err(|_| "which camera?".to_string())?;
+    let millis: u64 = header("time")
+        .parse()
+        .map_err(|_| "which moment?".to_string())?;
+    let folder = percent_decode(header("folder")).ok_or("which folder?")?;
+    let label = library(&session)
+        .and_then(|library| library.cameras.get(camera).map(|c| c.label.clone()))
+        .ok_or("that camera is no longer open")?;
+    let folder = Path::new(&folder).join("pictures");
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    // The time is in the name to the millisecond, so pictures of different moments never
+    // overwrite each other.
+    let name = format!(
+        "{}_{}.{:03}Z.png",
+        crate::naming::sanitize(&label),
+        timeutil::for_file_name(millis * 1_000_000).trim_end_matches('Z'),
+        millis % 1000
+    );
+    let path = folder.join(name);
+    std::fs::write(&path, png).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    session
+        .revealable
+        .lock()
+        .unwrap()
+        .pictures
+        .insert(path.clone());
+    Ok(text(&path))
+}
+
+/// Undoes `encodeURIComponent`, which the page uses because a header cannot carry every
+/// character a folder name can.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%' {
+            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Stops the scan or conversion under way.
 #[tauri::command]
 fn cancel(session: State<Session>) {
     session.cancel.store(true, Ordering::Relaxed);
 }
 
-/// Shows a file or folder in the system's file browser.
+/// Shows a file or folder in the system's file browser. Only paths this program produced
+/// are accepted.
 #[tauri::command]
-fn reveal(path: String) {
-    let path = Path::new(&path);
-    let mut command = if cfg!(target_os = "macos") {
-        let mut command = std::process::Command::new("open");
-        if path.is_file() {
-            command.arg("-R");
-        }
-        command
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("explorer")
+fn reveal(session: State<Session>, path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if !session.revealable.lock().unwrap().allows(&path) {
+        return Err("that is not a file this program made".into());
+    }
+    // Nothing useful can be done if the file browser will not start.
+    if let Ok(mut child) = file_browser(&path).spawn() {
+        // Waiting in the background keeps the finished process from lingering on Unix.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn file_browser(path: &Path) -> Command {
+    let mut command = Command::new("open");
+    if path.is_file() {
+        command.arg("-R");
+    }
+    command.arg(path);
+    command
+}
+
+#[cfg(windows)]
+fn file_browser(path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new("explorer");
+    if path.is_file() {
+        // Explorer wants "/select," and the quoted path as one argument; the usual
+        // quoting would put the quotes around both.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
     } else {
-        std::process::Command::new("xdg-open")
-    };
+        command.arg(path);
+    }
+    command
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn file_browser(path: &Path) -> Command {
     // Linux has no common way to select a file, so its folder is opened instead.
-    let target = if cfg!(target_os = "linux") && path.is_file() {
+    let target = if path.is_file() {
         path.parent().unwrap_or(path)
     } else {
         path
     };
-    // Nothing useful can be done if the file browser will not start.
-    let _ = command.arg(target).spawn();
+    let mut command = Command::new("xdg-open");
+    command.arg(target);
+    command
 }
 
 #[tauri::command]
@@ -402,6 +541,7 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
             camera_index,
             camera_frames,
             convert_recordings,
+            save_picture,
             cancel,
             reveal,
             about,
@@ -409,4 +549,42 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
         ])
         .run(tauri::generate_context!())
         .map_err(|e| anyhow!("cannot open the window: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_survive_the_trip_through_a_header() {
+        assert_eq!(
+            percent_decode("%2FUsers%2Fa%20b%2Frec%20on%20fire%2F%C3%A9").as_deref(),
+            Some("/Users/a b/rec on fire/é")
+        );
+        assert_eq!(percent_decode("plain").as_deref(), Some("plain"));
+        assert_eq!(percent_decode("cut%2"), None);
+        assert_eq!(percent_decode("%zz"), None);
+    }
+
+    #[test]
+    fn only_what_the_program_made_can_be_shown() {
+        let mut revealable = Revealable::default();
+        revealable.result.insert(PathBuf::from("/out/a.mp4"));
+        revealable
+            .pictures
+            .insert(PathBuf::from("/out/pictures/a.png"));
+        assert!(revealable.allows(Path::new("/out/a.mp4")));
+        assert!(revealable.allows(Path::new("/out/pictures/a.png")));
+        assert!(!revealable.allows(Path::new("/out/b.mp4")));
+        assert!(!revealable.allows(Path::new("/etc/passwd")));
+    }
+
+    #[test]
+    fn an_end_time_includes_all_of_its_second() {
+        let end = end_of_second(timeutil::parse("2026-01-02 03:04:05").unwrap());
+        // A frame half a second into 03:04:05 is kept; the next second's first is not.
+        assert!(1_767_323_045_500_000_000 <= end);
+        assert!(end < 1_767_323_046_000_000_000);
+        assert_eq!(end_of_second(u64::MAX), u64::MAX);
+    }
 }

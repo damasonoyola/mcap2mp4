@@ -9,6 +9,10 @@
 
 <header class="bar toolbar" data-tauri-drag-region>
   <div class="window-title" data-tauri-drag-region>mcap2mp4</div>
+  <div class="segments" role="tablist" aria-label="What to do with the recordings">
+    <button id="tab-convert" class="segment" role="tab">Convert</button>
+    <button id="tab-view" class="segment" role="tab">View</button>
+  </div>
   <div class="toolbar-actions">
     <button id="add-folder" class="button quiet">Add Folder…</button>
     <button id="add-files" class="button quiet">Add Files…</button>
@@ -58,6 +62,10 @@
       <pre id="log"></pre>
     </details>
   </section>
+
+  <section id="viewer" class="viewer" hidden>
+    <div id="tiles" class="tiles"></div>
+  </section>
 </main>
 
 <footer id="footer" class="bar footer" hidden>
@@ -81,6 +89,23 @@
     <button id="convert" class="button primary"></button>
   </div>
 </footer>
+
+<footer id="transport" class="bar footer transport" hidden>
+  <button id="play" class="button icon" aria-label="Play">
+    <svg id="play-icon" viewBox="0 0 16 16" aria-hidden="true"><path class="solid" d="M4.5 2.8v10.4L13 8z"/></svg>
+    <svg id="pause-icon" viewBox="0 0 16 16" aria-hidden="true" hidden><path class="solid" d="M4 3h3v10H4zM9 3h3v10H9z"/></svg>
+  </button>
+  <span id="clock" class="clock"></span>
+  <input id="timeline" type="range" min="0" max="1" step="any" value="0" aria-label="Moment shown">
+  <span id="clock-end" class="caption"></span>
+  <select id="speed" class="button" aria-label="Playback speed"></select>
+  <button id="save-picture" class="button">Save Picture</button>
+</footer>
+
+<div id="saved-note" class="saved-note" hidden>
+  <span id="saved-text"></span>
+  <button id="saved-show" class="link"></button>
+</div>
 
 <div id="drop-hint" class="drop-hint" hidden><div>Drop to add recordings</div></div>
 
@@ -124,6 +149,7 @@
   </form>
 </dialog>
 
+<script src="viewer.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

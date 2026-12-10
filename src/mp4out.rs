@@ -3,6 +3,7 @@
 //! Frames go to disk as they arrive, so memory use does not grow with the video's length,
 //! and FFmpeg switches to 64-bit sizes by itself when a file passes 4 GB.
 
+use crate::timeutil;
 use anyhow::{bail, Context, Result};
 use ffmpeg_next as ff;
 use ffmpeg_next::ffi;
@@ -12,15 +13,13 @@ use std::path::Path;
 /// fine enough for any camera frame rate.
 const TIMESCALE: i32 = 90_000;
 
-/// Used for the last frame's display time when a video has a single frame.
-const FALLBACK_FRAME_NS: u64 = 100_000_000;
-
 #[derive(Clone)]
 pub struct VideoInfo {
     pub width: u32,
     pub height: u32,
     /// The stream reorders frames. Recorded times are in arrival order, so such a stream
-    /// would play with wrong timing. Camera encoders normally do not do this.
+    /// would play with wrong timing; the converter refuses it. Camera encoders normally do
+    /// not do this.
     pub reorders_frames: bool,
 }
 
@@ -54,14 +53,21 @@ pub struct Mp4Writer {
     /// The newest frame is held back until the next one arrives, because a frame's
     /// display time is the gap to the frame after it.
     pending: Option<(ff::Packet, i64)>,
-    last_gap: i64,
     frames: u64,
     bytes: u64,
 }
 
 impl Mp4Writer {
-    /// `parameter_sets` is the stream's SPS and PPS in Annex-B form.
-    pub fn create(path: &Path, parameter_sets: &[u8], info: &VideoInfo) -> Result<Self> {
+    /// `parameter_sets` is the stream's SPS and PPS in Annex-B form. `start` is when the
+    /// first frame was recorded (nanoseconds since 1970 UTC); it goes into the file's
+    /// `creation_time`. An MP4 header holds whole seconds only, so the sub-second part of
+    /// `start` is lost and a reader gets the start rounded down to the second.
+    pub fn create(
+        path: &Path,
+        parameter_sets: &[u8],
+        info: &VideoInfo,
+        start: u64,
+    ) -> Result<Self> {
         // The format is named because the file is written under a temporary name.
         let mut output = ff::format::output_as(path, "mp4")
             .with_context(|| format!("cannot create {}", path.display()))?;
@@ -91,6 +97,10 @@ impl Mp4Writer {
                 (*par).extradata_size = parameter_sets.len() as i32;
             }
         }
+        // Metadata has to be in place before the header is written.
+        let mut metadata = ff::Dictionary::new();
+        metadata.set("creation_time", &timeutil::iso(start));
+        output.set_metadata(metadata);
         output.write_header().context("cannot start the MP4 file")?;
         // FFmpeg may adjust the clock when it writes the header; use what it settled on.
         let time_base = output
@@ -102,7 +112,6 @@ impl Mp4Writer {
             time_base,
             first_ns: None,
             pending: None,
-            last_gap: 0,
             frames: 0,
             bytes: 0,
         })
@@ -123,8 +132,7 @@ impl Mp4Writer {
         let mut at = self.ticks(log_time.saturating_sub(first));
         if let Some((mut previous, previous_at)) = self.pending.take() {
             at = at.max(previous_at + 1);
-            self.last_gap = at - previous_at;
-            previous.set_duration(self.last_gap);
+            previous.set_duration(at - previous_at);
             previous
                 .write_interleaved(&mut self.output)
                 .context("cannot write to the MP4 file")?;
@@ -151,15 +159,12 @@ impl Mp4Writer {
         self.bytes
     }
 
-    /// Completes the file. Without this call the file is not playable.
-    pub fn finish(mut self) -> Result<()> {
+    /// Completes the file. Without this call the file is not playable. `frame_spacing_ns`
+    /// is the camera's normal time between frames; the last frame is shown that long (a
+    /// pause before it in the recording says nothing about how long it should stay).
+    pub fn finish(mut self, frame_spacing_ns: u64) -> Result<()> {
         if let Some((mut last, _)) = self.pending.take() {
-            let gap = if self.last_gap > 0 {
-                self.last_gap
-            } else {
-                self.ticks(FALLBACK_FRAME_NS)
-            };
-            last.set_duration(gap);
+            last.set_duration(self.ticks(frame_spacing_ns).max(1));
             last.write_interleaved(&mut self.output)
                 .context("cannot write to the MP4 file")?;
         }

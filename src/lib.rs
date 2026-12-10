@@ -4,6 +4,7 @@ pub mod convert;
 pub mod gui;
 pub mod h264;
 pub mod library;
+pub mod mp4in;
 pub mod mp4out;
 pub mod naming;
 pub mod reader;

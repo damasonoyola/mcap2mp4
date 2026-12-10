@@ -1,7 +1,7 @@
 //! The recordings open in the window: which cameras they hold, and where every frame of
 //! every camera is, so any moment can be shown without reading the recordings again.
 
-use crate::convert::find_recordings;
+use crate::convert::{require_recordings, scan_recordings};
 use crate::{h264, naming, reader};
 use anyhow::{Context, Result};
 use memmap2::Mmap;
@@ -75,13 +75,15 @@ impl Library {
         progress: &mut dyn FnMut(usize, usize),
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        let files = find_recordings(inputs)?;
+        let found = require_recordings(scan_recordings(inputs)?)?;
+        let files = found.recordings;
         let mut cameras: BTreeMap<(PathBuf, String), Camera> = BTreeMap::new();
         let mut library = Self {
             maps: Vec::new(),
             recordings: files.len(),
             cameras: Vec::new(),
-            problems: Vec::new(),
+            // Folders that could not be looked in are the first problems to report.
+            problems: found.skipped,
         };
         for (index, path) in files.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {

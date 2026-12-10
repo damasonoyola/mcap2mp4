@@ -253,6 +253,132 @@ main {
   user-select: text;
 }
 
+/* Convert or View */
+
+.segments {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--control-radius);
+  background: var(--fill);
+}
+
+.segment {
+  height: calc(var(--control-height) - 4px);
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  cursor: default;
+}
+.segment:hover { color: var(--text); }
+.segment.on {
+  background: light-dark(#fff, color-mix(in srgb, CanvasText 20%, transparent));
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.segment:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 55%, transparent); }
+
+/* Viewer: the cameras fill the space between the two bars. */
+
+main.viewing { padding: var(--toolbar-height) 0 var(--footer-height); overflow: hidden; }
+
+.viewer { height: 100%; }
+
+.tiles { display: grid; gap: 6px; height: 100%; padding: 8px; }
+
+.tile {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 8px;
+  background: #000;
+  overflow: hidden;
+}
+.tile canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+/* Labels sit on the picture, so they keep their own colours in light and dark. */
+.tile-name {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  max-width: calc(100% - 16px);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tile-note {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 12px;
+  padding: 0 12px;
+}
+
+/* Each camera's own Save Picture button. */
+.tile-save {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--control-radius);
+  background: rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+}
+.tile-save:hover { background: rgba(0, 0, 0, 0.75); }
+/* Nothing to save at this moment: the button stays in place, dimmed. */
+.tile-save:disabled { opacity: 0.45; }
+.tile-save:disabled:hover { background: rgba(0, 0, 0, 0.55); }
+
+.transport { justify-content: flex-start; gap: 12px; }
+.clock { min-width: 8ch; font-weight: 500; }
+#timeline { flex: 1; min-width: 0; accent-color: var(--accent); }
+.button svg .solid { fill: currentColor; stroke: none; }
+select.button { -webkit-appearance: none; appearance: none; text-align: center; }
+
+/* A short confirmation above the bottom bar. */
+.saved-note {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--footer-height) + 14px);
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--card-radius);
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+.link { color: var(--accent); background: none; border: 0; padding: 0; font: inherit; cursor: default; }
+.link:hover { text-decoration: underline; }
+
 /* Progress */
 
 .progress { display: flex; align-items: center; gap: 10px; }

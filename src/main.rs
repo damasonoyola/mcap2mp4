@@ -5,7 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use mcap2mp4::convert::{self, Event, Options};
 use mcap2mp4::{naming, reader, timeutil};
 use sha2::{Digest, Sha256};
@@ -62,22 +62,80 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    // Started with nothing after the program name (a double-click): open the window.
-    if std::env::args_os().len() <= 1 {
-        return match mcap2mp4::init().and_then(|()| mcap2mp4::gui::run(Vec::new())) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("mcap2mp4: {e:#}");
-                ExitCode::FAILURE
-            }
-        };
+    // Started with nothing after the program name (a double-click), or with files or
+    // folders dropped on its icon, which arrive as bare paths: open the window.
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.is_empty() || starts_with_paths(&args) {
+        return open_window(args);
     }
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() => {
+            tell(&format!("{e}"));
+            return ExitCode::FAILURE;
+        }
+        // --help and --version are not failures.
+        Err(e) => e.exit(),
+    };
+    if let Command::Window { inputs } = &cli.command {
+        return open_window(inputs.clone());
+    }
+    match run(cli) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("mcap2mp4: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// True when the first argument is an existing file or folder rather than a subcommand.
+fn starts_with_paths(args: &[PathBuf]) -> bool {
+    let first = args[0].to_string_lossy();
+    !first.starts_with('-') && Cli::command().find_subcommand(&*first).is_none() && args[0].exists()
+}
+
+fn open_window(inputs: Vec<PathBuf>) -> ExitCode {
+    match mcap2mp4::init().and_then(|()| mcap2mp4::gui::run(inputs)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tell(&format!("mcap2mp4: {e:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Says why the program cannot go on. A Windows release build has no terminal, so a
+/// double-click would otherwise do nothing at all.
+fn tell(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    message_box(message);
+}
+
+#[cfg(windows)]
+fn message_box(message: &str) {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            window: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+    const MB_OK_AND_ERROR_ICON: u32 = 0x10;
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+    // SAFETY: both strings are NUL-terminated and outlive the call; a null window means
+    // the box has no owner.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("mcap2mp4").as_ptr(),
+            MB_OK_AND_ERROR_ICON,
+        );
     }
 }
 
@@ -124,10 +182,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Command::Window { inputs } => {
-            mcap2mp4::gui::run(inputs)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        // `main` opens the window before the engine is set up here.
+        Command::Window { .. } => unreachable!("main opens the window"),
         Command::Info { inputs } => {
             for path in convert::find_recordings(&inputs)? {
                 info(&path);
@@ -152,6 +208,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 struct CameraInfo {
     format: String,
     frames: u64,
+    /// Earliest and latest recorded times; a camera's clock can step backwards.
     first: u64,
     last: u64,
 }
@@ -168,7 +225,8 @@ fn info(path: &std::path::Path) {
                 last: frame.log_time,
             });
         camera.frames += 1;
-        camera.last = frame.log_time;
+        camera.first = camera.first.min(frame.log_time);
+        camera.last = camera.last.max(frame.log_time);
         Ok(())
     });
     println!("{}", path.display());

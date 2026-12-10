@@ -12,6 +12,7 @@ use ffmpeg_next as ff;
 use foxglove_protos::foxglove::CompressedVideo::CompressedVideo;
 use mcap::records::MessageHeader;
 use mcap2mp4::convert::{self, Options};
+use mcap2mp4::mp4in::read_mp4;
 use mcap2mp4::mp4out::{self, Mp4Writer};
 use mcap2mp4::{h264, reader};
 use protobuf::Message as _;
@@ -107,6 +108,7 @@ fn video_larger_than_4_gb_reads_back_frame_for_frame() {
         &path,
         &h264::parameter_sets(&frames[0]).unwrap(),
         &mp4out::probe(&frames[0]).unwrap(),
+        0,
     )
     .unwrap();
     let mut written = 0u64;
@@ -117,7 +119,7 @@ fn video_larger_than_4_gb_reads_back_frame_for_frame() {
             .unwrap();
         written += 1;
     }
-    writer.finish().unwrap();
+    writer.finish(FRAME_GAP_NS).unwrap();
     let size = std::fs::metadata(&path).unwrap().len();
     assert!(size > u64::from(u32::MAX), "the file is only {size} bytes");
 
@@ -231,4 +233,72 @@ fn breaks_and_backwards_time() {
         second.windows(2).all(|w| w[1] > w[0]),
         "the video's clock never runs backwards"
     );
+}
+
+#[test]
+#[ignore = "needs MCAP2MP4_SAMPLE"]
+fn mp4_reads_back_what_was_written() {
+    let sample = std::env::var("MCAP2MP4_SAMPLE").expect("set MCAP2MP4_SAMPLE to a recording");
+    mcap2mp4::init().unwrap();
+    let mut source: Vec<(u64, Vec<u8>)> = Vec::new();
+    reader::read_video(Path::new(&sample), |frame| {
+        source.push((frame.log_time, frame.data.to_vec()));
+        Ok(())
+    })
+    .unwrap();
+    let first = source
+        .iter()
+        .position(|(_, f)| h264::is_keyframe(f) && h264::parameter_sets(f).is_some())
+        .expect("the recording has a keyframe with parameter sets");
+    let source = &source[first..];
+    let start = source[0].0;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("round_trip.mp4");
+    let mut writer = Mp4Writer::create(
+        &path,
+        &h264::parameter_sets(&source[0].1).unwrap(),
+        &mp4out::probe(&source[0].1).unwrap(),
+        start,
+    )
+    .unwrap();
+    for (time, data) in source {
+        writer.write(*time, data, h264::is_keyframe(data)).unwrap();
+    }
+    writer.finish(50_000_000).unwrap();
+
+    let is_parameter_set = |unit: &[u8]| matches!(unit[0] & 0x1f, 7 | 8);
+    let mut read = 0usize;
+    let info = read_mp4(&path, |frame| {
+        let (time, data) = &source[read];
+        let wanted: Vec<&[u8]> = h264::nal_units(data).collect();
+        let got: Vec<&[u8]> = h264::nal_units(frame.data).collect();
+        // A keyframe may have gained the stream's SPS and PPS in front.
+        let skip = if got.len() > wanted.len() {
+            got.iter().take_while(|u| is_parameter_set(u)).count()
+        } else {
+            0
+        };
+        assert_eq!(&got[skip..], &wanted[..], "frame {read} differs");
+        assert_eq!(frame.keyframe, h264::is_keyframe(data), "frame {read}");
+        if frame.keyframe {
+            assert!(h264::parameter_sets(frame.data).is_some(), "frame {read}");
+            assert!(h264::codec_string(frame.data).is_some(), "frame {read}");
+        }
+        // The file's start has whole seconds only, so a frame's time is the recorded time
+        // minus the first frame's sub-second part: compare the distance from the first frame.
+        let from_first = frame.time - start / 1_000_000_000 * 1_000_000_000;
+        let want = time - start;
+        assert!(
+            from_first.abs_diff(want) <= 1_000_000_000 / 90_000 + 1,
+            "frame {read} is at {from_first} ns, wanted {want}"
+        );
+        read += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, source.len());
+    assert_eq!(info.frames, source.len() as u64);
+    assert_eq!(info.start, Some(start / 1_000_000_000 * 1_000_000_000));
+    println!("{read} frames read back, start {:?}", info.start);
 }

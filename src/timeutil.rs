@@ -1,6 +1,6 @@
 //! Times are nanoseconds since 1970 UTC, as recorded in the MCAP.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
 
 fn utc(ns: u64) -> DateTime<chrono::Utc> {
@@ -11,6 +11,11 @@ fn utc(ns: u64) -> DateTime<chrono::Utc> {
 /// `2026-01-02 03:04:05`, for the manifest and messages.
 pub fn display(ns: u64) -> String {
     utc(ns).format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// `2026-01-02T03:04:05.123456Z`, the form MP4 metadata takes.
+pub fn iso(ns: u64) -> String {
+    utc(ns).format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
 /// `2026-01-02T03-04-05Z`, for file names.
@@ -41,7 +46,11 @@ pub fn parse(text: &str) -> Result<u64> {
     if seconds < 0 {
         bail!("the time {text:?} is before 1970");
     }
-    Ok(seconds as u64 * 1_000_000_000)
+    // Recorded times are 64-bit nanoseconds, which end in the year 2554.
+    u64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .with_context(|| format!("the time {text:?} is too far in the future"))
 }
 
 #[cfg(test)]
@@ -72,5 +81,13 @@ mod tests {
     #[test]
     fn rejects_what_is_not_a_time() {
         assert!(parse("yesterday").is_err());
+    }
+
+    #[test]
+    fn rejects_times_the_recordings_cannot_hold() {
+        assert!(parse("1969-12-31 23:59:59").is_err());
+        assert!(parse("2554-01-01 00:00:00").is_ok());
+        assert!(parse("2555-01-01 00:00:00").is_err());
+        assert!(parse("9999-12-31 23:59:59").is_err());
     }
 }

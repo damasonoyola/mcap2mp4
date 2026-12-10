@@ -14,13 +14,18 @@ document.documentElement.dataset.os = os;
 const fileBrowser = { macos: 'Finder', windows: 'File Explorer', linux: 'Files' }[os];
 
 const state = {
+  tab: 'convert',       // which of Convert and View is showing
   inputs: [],
+  queued: [],           // dropped while reading; read once the current read ends
+  notices: [],          // what could not be added, shown with the problems
   reading: false,
   readingCount: null,   // [done, total] while reading
   scan: null,           // what the recordings hold
   scanError: null,
   outDir: null,         // chosen folder; null means the default
   options: { join: true, split: false, splitGb: 1, range: false, start: '', end: '' },
+  rangeDefault: { start: '', end: '' },  // what the range fields were last filled with
+  thumbs: new Map(),    // camera number -> its drawn thumbnail
   job: null,            // { done, total } while converting
   result: null,         // the last conversion's outcome
   failure: null,        // why the last conversion stopped
@@ -63,15 +68,36 @@ function when(first, last) {
 }
 
 const folderName = path => path.split(/[\\/]/).filter(Boolean).slice(-2).join(' › ');
-const validTime = text => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?Z?$/.test(text.trim());
+
+// Reads a time the way the program does (timeutil::parse), so a mistake shows here and not
+// after Convert. Returns whole seconds since 1970 UTC, or null.
+function parseTime(text) {
+  const t = text.trim();
+  // With an offset: seconds are needed, a fraction is allowed and ignored.
+  // Without one: seconds are optional and the time is UTC.
+  const m = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.exec(t)
+    || /^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(t);
+  if (!m) return null;
+  const [year, month, dayOfMonth, hour, min, sec] = m.slice(1, 7).map(n => Number(n || 0));
+  if (year < 1970 || month < 1 || month > 12 || hour > 23 || min > 59 || sec > 60) return null;
+  if (dayOfMonth < 1 || dayOfMonth > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+  let offset = 0;
+  if (m[7] && !/^[Zz]$/.test(m[7])) {
+    const [oh, om] = m[7].slice(1).split(':').map(Number);
+    if (oh > 23 || om > 59) return null;
+    offset = (m[7][0] === '-' ? -1 : 1) * (oh * 60 + om) * 60;
+  }
+  const seconds = Date.UTC(year, month - 1, dayOfMonth, hour, min, sec) / 1000 - offset;
+  return seconds < 0 ? null : seconds;
+}
 
 function rangeProblem() {
   const { range, start, end } = state.options;
   if (!range) return null;
   for (const [name, text] of [['From', start], ['To', end]]) {
-    if (text.trim() && !validTime(text)) return `${name}: write the time like 2026-01-02 03:04:05.`;
+    if (text.trim() && parseTime(text) === null) return `${name}: write the time like 2026-01-02 03:04:05.`;
   }
-  if (start.trim() && end.trim() && end.trim() <= start.trim()) return 'The end must be after the start.';
+  if (start.trim() && end.trim() && parseTime(end) <= parseTime(start)) return 'The end must be after the start.';
   return null;
 }
 
@@ -84,59 +110,115 @@ function videoCount() {
 // Reading recordings
 
 async function addInputs(paths) {
-  const fresh = paths.filter(p => !state.inputs.includes(p));
-  if (!fresh.length || state.job) return;
-  state.inputs.push(...fresh);
-  await read();
+  if (state.job) return;
+  const fresh = paths.filter(p => !state.inputs.includes(p) && !state.queued.includes(p));
+  if (!fresh.length) return;
+  // A drop during a read waits its turn: the read then starts again with everything.
+  state.queued.push(...fresh);
+  if (!state.reading) await read();
+}
+
+// The range follows the recordings, unless the person typed times of their own.
+function refreshRange(scan) {
+  const { options, rangeDefault } = state;
+  if (!options.start || options.start === rangeDefault.start) options.start = scan.first;
+  if (!options.end || options.end === rangeDefault.end) options.end = scan.last;
+  state.rangeDefault = { start: scan.first, end: scan.last };
 }
 
 async function read() {
-  Object.assign(state, { reading: true, readingCount: null, scanError: null, result: null, failure: null, log: [] });
-  render();
-  try {
-    state.scan = await invoke('scan_recordings', { inputs: state.inputs });
-    if (!state.options.start) state.options.start = state.scan.first;
-    if (!state.options.end) state.options.end = state.scan.last;
-  } catch (problem) {
-    state.scan = null;
-    state.scanError = String(problem);
-    state.inputs = [];
+  state.reading = true;
+  state.notices = [];
+  let changed = false;
+  while (state.queued.length) {
+    const added = state.queued.splice(0);
+    const inputs = [...state.inputs, ...added];
+    state.readingCount = null;
+    render();
+    try {
+      const scan = await invoke('scan_recordings', { inputs });
+      Object.assign(state, { inputs, scan, scanError: null, result: null, failure: null, log: [], thumbs: new Map() });
+      refreshRange(scan);
+      changed = true;
+      // Stop means stop: what was dropped meanwhile is not read either.
+      if (scan.stopped) state.queued = [];
+    } catch (problem) {
+      // Whatever was open before stays open.
+      if (state.scan) {
+        const names = added.map(p => p.split(/[\\/]/).filter(Boolean).pop() || p).join(', ');
+        state.notices.push(`Could not add ${names}: ${problem}`);
+      } else {
+        state.scanError = String(problem);
+      }
+    }
   }
   state.reading = false;
+  if (changed) await Viewer.open(state.scan);
+  else if (!state.scan) Viewer.close();
+  Viewer.setActive(state.tab === 'view' && Boolean(state.scan));
   render();
-  if (state.scan) drawThumbnails();
+  if (changed) drawThumbnails();
 }
 
 function clear() {
-  Object.assign(state, { inputs: [], scan: null, scanError: null, outDir: null, result: null, failure: null, log: [] });
+  Object.assign(state, { inputs: [], queued: [], notices: [], scan: null, scanError: null, outDir: null, result: null, failure: null, log: [], thumbs: new Map() });
   state.options.start = state.options.end = '';
+  state.rangeDefault = { start: '', end: '' };
+  Viewer.close();
+  Viewer.setActive(false);
   render();
 }
 
-// Each camera's first picture, decoded by the web view itself.
+function setTab(tab) {
+  state.tab = tab;
+  Viewer.setActive(tab === 'view' && Boolean(state.scan));
+  render();
+}
+
+// Decodes one keyframe with the web view's own decoder, which is closed when done.
+function decodePicture(codec, data) {
+  return new Promise((resolve, reject) => {
+    const decoder = new VideoDecoder({ output: resolve, error: reject });
+    const finish = () => { if (decoder.state !== 'closed') decoder.close(); };
+    try {
+      decoder.configure({ codec, optimizeForLatency: true });
+      decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data }));
+    } catch (problem) {
+      finish();
+      reject(problem);
+      return;
+    }
+    // The picture arrives before the flush ends; if it did not, the flush ending says so.
+    decoder.flush().then(() => reject(new Error('no picture came out')), reject).finally(finish);
+  });
+}
+
+// Each camera's first picture. Drawn once per scan; render() puts it back whenever the
+// rows are rebuilt.
 async function drawThumbnails() {
   if (typeof VideoDecoder === 'undefined') return;
-  for (const [index, camera] of state.scan.cameras.entries()) {
-    const holder = document.querySelector(`[data-thumb="${index}"]`);
-    if (!holder || !camera.codec) continue;
+  const scan = state.scan;
+  for (const [index, camera] of scan.cameras.entries()) {
+    if (!camera.codec) continue;
     try {
       const data = await invoke('keyframe', { camera: index });
       if (!data.byteLength) continue;
-      const picture = await new Promise((resolve, reject) => {
-        const decoder = new VideoDecoder({ output: resolve, error: reject });
-        decoder.configure({ codec: camera.codec, optimizeForLatency: true });
-        decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data }));
-        decoder.flush().catch(reject);
-      });
+      const picture = await decodePicture(camera.codec, data);
       const canvas = document.createElement('canvas');
       canvas.width = 224;
       canvas.height = 126;
-      // Fill the thumbnail, cropping whatever does not fit its shape.
-      const scale = Math.max(canvas.width / picture.displayWidth, canvas.height / picture.displayHeight);
-      const [w, h] = [picture.displayWidth * scale, picture.displayHeight * scale];
-      canvas.getContext('2d').drawImage(picture, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-      picture.close();
-      holder.replaceChildren(canvas);
+      try {
+        // Fill the thumbnail, cropping whatever does not fit its shape.
+        const scale = Math.max(canvas.width / picture.displayWidth, canvas.height / picture.displayHeight);
+        const [w, h] = [picture.displayWidth * scale, picture.displayHeight * scale];
+        canvas.getContext('2d').drawImage(picture, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+      } finally {
+        picture.close();
+      }
+      // Other recordings may have been opened meanwhile; this picture belongs to the old ones.
+      if (scan !== state.scan) return;
+      state.thumbs.set(index, canvas);
+      document.querySelector(`[data-thumb="${index}"]`)?.replaceChildren(canvas);
     } catch (problem) {
       invoke('page_error', { message: `thumbnail for ${camera.label}: ${problem}` });
     }
@@ -146,7 +228,7 @@ async function drawThumbnails() {
 // Converting
 
 async function convert() {
-  if (state.job || !state.scan || rangeProblem()) return;
+  if (state.job || state.reading || !state.scan || state.scan.stopped || rangeProblem()) return;
   Object.assign(state, { job: { done: 0, total: state.scan.recordings }, result: null, failure: null, log: [] });
   render();
   const events = new Channel();
@@ -173,7 +255,6 @@ async function convert() {
   }
   state.job = null;
   render();
-  drawThumbnails();
 }
 
 // Drawing
@@ -189,6 +270,7 @@ function renderCamera(camera, index) {
   const row = el('li', 'camera');
   const thumb = el('div', 'thumb', camera.codec ? '' : 'No picture');
   thumb.dataset.thumb = index;
+  if (state.thumbs.has(index)) thumb.replaceChildren(state.thumbs.get(index));
   const text = el('div', 'camera-text');
   text.append(el('div', 'camera-name', camera.label));
   text.append(el('div', 'camera-when', `${plural(camera.files, 'recording', 'recordings')}, ${clock(camera.first)} to ${clock(camera.last)}`));
@@ -202,6 +284,10 @@ function renderCamera(camera, index) {
     show.onclick = () => invoke('reveal', { path: videos[0].path });
     line.append(show);
     text.append(line);
+    // Anything short of a plain OK is said in full, such as frames that were left out.
+    for (const status of new Set(videos.map(v => v.status).filter(s => s !== 'OK'))) {
+      text.append(el('div', 'camera-state warn', status.replace(/^OK \((.*)\)$/, '$1')));
+    }
   } else if (camera.cutOffFiles) {
     const what = camera.cutOffFiles === 1 ? 'One recording was cut off' : `${camera.cutOffFiles} recordings were cut off`;
     text.append(el('div', 'camera-state warn', `${what}; everything before the cut is kept.`));
@@ -216,7 +302,7 @@ function renderCamera(camera, index) {
 
 function renderFooter() {
   const { job, result, failure, scan } = state;
-  $('footer').hidden = !scan;
+  $('footer').hidden = !scan || state.tab !== 'convert';
   if (!scan) return;
 
   $('out-dir-name').textContent = folderName(state.outDir || scan.defaultOutDir);
@@ -259,14 +345,20 @@ function renderFooter() {
   $('convert').hidden = Boolean(job);
   $('convert').classList.toggle('primary', !saved);
   $('convert').textContent = saved ? 'Convert Again' : `Convert ${plural(videoCount(), 'Video', 'Videos')}`;
-  $('convert').disabled = !scan.cameras.length || Boolean(rangeProblem());
+  $('convert').disabled = !scan.cameras.length || scan.stopped || state.reading || Boolean(rangeProblem());
 }
 
 function render() {
   const { scan, reading } = state;
+  const viewing = state.tab === 'view';
+  $('tab-convert').classList.toggle('on', !viewing);
+  $('tab-view').classList.toggle('on', viewing);
   $('empty').hidden = reading || Boolean(scan);
   $('reading').hidden = !reading;
-  $('list').hidden = reading || !scan;
+  $('list').hidden = reading || !scan || viewing;
+  $('viewer').hidden = reading || !scan || !viewing;
+  $('transport').hidden = reading || !scan || !viewing;
+  $('content').classList.toggle('viewing', viewing && Boolean(scan) && !reading);
   for (const id of ['add-folder', 'add-files']) $(id).disabled = reading || Boolean(state.job);
 
   if (reading) {
@@ -280,15 +372,19 @@ function render() {
     : 'Drop a folder of .mcap recordings, or single files. Each camera becomes one video.';
 
   if (scan) {
-    $('headline').textContent = scan.cameras.length ? plural(scan.cameras.length, 'camera', 'cameras') : 'No camera video found';
-    $('subline').textContent = scan.cameras.length
-      ? `${plural(scan.recordings, 'recording', 'recordings')}. ${when(scan.first, scan.last)} UTC`
-      : `${plural(scan.recordings, 'recording was', 'recordings were')} read.`;
+    $('headline').textContent = scan.cameras.length
+      ? (scan.stopped ? `${plural(scan.cameras.length, 'camera', 'cameras')} so far` : plural(scan.cameras.length, 'camera', 'cameras'))
+      : 'No camera video found';
+    $('subline').textContent = scan.stopped
+      ? 'Reading was stopped, so some recordings are missing from this list. Choose Remove All and add them again to convert.'
+      : scan.cameras.length
+        ? `${plural(scan.recordings, 'recording', 'recordings')}. ${when(scan.first, scan.last)} UTC`
+        : `${plural(scan.recordings, 'recording was', 'recordings were')} read.`;
     $('clear').disabled = Boolean(state.job);
     $('cameras').replaceChildren(...scan.cameras.map(renderCamera));
     $('cameras').hidden = !scan.cameras.length;
 
-    const problems = [...scan.problems, ...(state.result ? state.result.problems : [])];
+    const problems = [...state.notices, ...scan.problems, ...(state.result ? state.result.problems : [])];
     $('problems').hidden = !problems.length;
     $('problems-title').textContent = plural(problems.length, 'problem', 'problems');
     $('problem-list').replaceChildren(...[...new Set(problems)].map(p => el('li', '', p)));
@@ -297,6 +393,56 @@ function render() {
     $('log').textContent = state.log.join('\n');
   }
   renderFooter();
+}
+
+// The bar under the cameras: play, the moment shown, the timeline, speed.
+
+const utcClock = ms => new Date(ms).toISOString().slice(11, 19);
+let dragging = false;       // the timeline is being dragged
+let resumeAfterDrag = false;
+
+function renderTransport() {
+  const { startMs, endMs, nowMs, playing, speed } = Viewer.state;
+  // These are SVG elements, which have no `hidden` property; the attribute does the work.
+  $('play-icon').toggleAttribute('hidden', playing);
+  $('pause-icon').toggleAttribute('hidden', !playing);
+  $('play').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+  $('clock').textContent = `${utcClock(nowMs)} UTC`;
+  $('clock-end').textContent = utcClock(endMs);
+  if (!dragging) $('timeline').value = endMs > startMs ? (nowMs - startMs) / (endMs - startMs) : 0;
+  $('speed').value = speed;
+  const { solo, cameras, showing } = Viewer.state;
+  $('save-picture').textContent = cameras > 1 && solo === null ? 'Save All Pictures' : 'Save Picture';
+  $('save-picture').disabled = showing === 0;
+}
+
+function timelineMoment() {
+  const { startMs, endMs } = Viewer.state;
+  return startMs + Number($('timeline').value) * (endMs - startMs);
+}
+
+// Saves what the cameras on screen are showing as PNG files, in a "pictures" folder
+// beside the videos.
+let savedNoteTimer = 0;
+
+// With a camera number, only that camera's picture is saved.
+async function savePictures(camera) {
+  const pictures = await Viewer.pictures(camera);
+  if (!pictures.length) return [];
+  const folder = state.outDir || state.scan.defaultOutDir;
+  const paths = [];
+  for (const picture of pictures) {
+    paths.push(await invoke('save_picture', picture.png, {
+      headers: { camera: String(picture.camera), time: String(Math.round(picture.timeMs)), folder: encodeURIComponent(folder) },
+    }));
+  }
+  $('saved-text').textContent = `${plural(paths.length, 'picture', 'pictures')} saved`;
+  $('saved-show').textContent = `Show in ${fileBrowser}`;
+  $('saved-show').onclick = () => invoke('reveal', { path: paths[0] });
+  $('saved-note').hidden = false;
+  clearTimeout(savedNoteTimer);
+  savedNoteTimer = setTimeout(() => { $('saved-note').hidden = true; }, 6000);
+  return paths;
 }
 
 // Choosing files and folders
@@ -352,7 +498,6 @@ function syncOptions() {
   state.result = null;
   state.failure = null;
   render();
-  if (state.scan) drawThumbnails();
 }
 
 async function openAbout() {
@@ -369,6 +514,38 @@ async function openAbout() {
 $('add-folder').onclick = $('choose-folder').onclick = () => choose(true);
 $('add-files').onclick = $('choose-files').onclick = () => choose(false);
 $('clear').onclick = clear;
+$('tab-convert').onclick = () => setTab('convert');
+$('tab-view').onclick = () => setTab('view');
+
+for (const speed of Viewer.SPEEDS) $('speed').add(new Option(`${speed}×`, speed));
+Viewer.onChange(renderTransport);
+$('play').onclick = () => Viewer.toggle();
+$('save-picture').onclick = () => savePictures();
+Viewer.onSavePicture(camera => savePictures(camera));
+$('speed').onchange = () => Viewer.setSpeed(Number($('speed').value));
+$('timeline').oninput = () => {
+  if (!dragging) {
+    dragging = true;
+    resumeAfterDrag = Viewer.state.playing;
+    Viewer.pause();
+  }
+  Viewer.seek(timelineMoment());
+};
+$('timeline').onchange = () => {
+  dragging = false;
+  if (resumeAfterDrag) Viewer.play();
+};
+
+document.addEventListener('keydown', event => {
+  if (state.tab !== 'view' || !state.scan || document.querySelector('dialog[open]')) return;
+  const step = event.shiftKey ? 10000 : 1000;
+  if (event.key === ' ') Viewer.toggle();
+  else if (event.key === 'ArrowLeft') Viewer.step(-step);
+  else if (event.key === 'ArrowRight') Viewer.step(step);
+  else if (event.key === 'Escape') Viewer.leaveSolo();
+  else return;
+  event.preventDefault();
+});
 $('stop-reading').onclick = () => invoke('cancel');
 $('out-dir').onclick = chooseOutDir;
 $('open-options').onclick = openOptions;
@@ -397,4 +574,27 @@ invoke('start').then(async start => {
   if (start.convert && state.scan) await convert();
   if (start.show === 'options' && state.scan) openOptions();
   if (start.show === 'about') openAbout();
+  if (start.show === 'view' && state.scan) {
+    setTab('view');
+    // Jump while paused, then play for a few seconds; after each, save pictures and say
+    // how the cameras are doing.
+    const check = async name => {
+      const saved = await savePictures();
+      invoke('page_error', { message: `viewer check (${name}): ${JSON.stringify({ ...Viewer.state, saved, tiles: Viewer.report() })}` });
+    };
+    const wait = ms => new Promise(done => setTimeout(done, ms));
+    if (start.at) {
+      Viewer.seek(Viewer.state.startMs + start.at * 1000);
+      await wait(1500);
+      await check('paused');
+    }
+    Viewer.play();
+    await wait(5000);
+    await check('playing');
+    // Back on Convert, each camera's row should still have its thumbnail.
+    setTab('convert');
+    await wait(300);
+    const drawn = document.querySelectorAll('.thumb canvas').length;
+    invoke('page_error', { message: `thumbnail check: ${drawn} of ${state.scan.cameras.length} drawn` });
+  }
 });
