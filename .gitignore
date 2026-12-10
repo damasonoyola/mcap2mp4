@@ -3,3 +3,5 @@ target/
 # Real camera recordings and their reference dumps stay out of the repository.
 /testdata
 __pycache__/
+# Written by the Tauri build.
+/gen

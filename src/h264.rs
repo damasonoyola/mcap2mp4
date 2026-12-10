@@ -77,6 +77,17 @@ pub fn parameter_sets(frame: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The codec description players and decoders ask for, `avc1.PPCCLL`: the profile,
+/// compatibility flags and level from this frame's SPS, in hexadecimal.
+pub fn codec_string(frame: &[u8]) -> Option<String> {
+    let sps = nal_units(frame).find(|u| nal_type(u) == NAL_SPS)?;
+    nal_units(frame).find(|u| nal_type(u) == NAL_PPS)?;
+    let [_, profile, compatibility, level, ..] = sps else {
+        return None;
+    };
+    Some(format!("avc1.{profile:02x}{compatibility:02x}{level:02x}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +118,15 @@ mod tests {
     fn keyframe_is_a_frame_with_an_idr_unit() {
         assert!(is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x65, 9]));
         assert!(!is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x41, 9]));
+    }
+
+    #[test]
+    fn codec_string_comes_from_the_sps() {
+        let frame = [
+            0, 0, 1, 0x67, 0x4d, 0x40, 0x29, 9, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 4,
+        ];
+        assert_eq!(codec_string(&frame).as_deref(), Some("avc1.4d4029"));
+        assert_eq!(codec_string(&[0, 0, 1, 0x65, 4]), None);
     }
 
     #[test]

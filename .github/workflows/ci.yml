@@ -27,13 +27,15 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
 
-      # FFmpeg is compiled from source on Linux and macOS. These are what that build needs:
-      # clang for the Rust bindings, libva for hardware decoding, nasm for the x86 code.
+      # FFmpeg is compiled from source on Linux and macOS; that needs clang for the Rust
+      # bindings and nasm for the x86 code. The rest is what the window (Tauri, WebKitGTK)
+      # builds against.
       - name: Build tools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libclang-dev pkg-config libva-dev nasm
+          sudo apt-get install -y clang libclang-dev pkg-config nasm \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev
 
       # Compiling FFmpeg from source on Windows needs a second toolchain, so a prebuilt
       # LGPL build is linked instead. "latest" moves; pin a dated build before a release.

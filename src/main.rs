@@ -1,6 +1,12 @@
+// A Windows program is either a console program, which opens a console window when
+// double-clicked, or a window program, which prints nothing to a terminal. This one is
+// used through its window, so release builds are window programs. Command-line output
+// still reaches a file or pipe (`mcap2mp4 info ... > out.txt`), just not the terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use mcap2mp4::convert::{self, Options};
+use mcap2mp4::convert::{self, Event, Options};
 use mcap2mp4::{naming, reader, timeutil};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,12 +54,24 @@ enum Command {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
     },
+    /// Open the window with these recordings or folders already listed
+    Window { inputs: Vec<PathBuf> },
     /// Print every video frame's time and SHA-256, for checking against another reader
     #[command(hide = true)]
     Frames { input: PathBuf },
 }
 
 fn main() -> ExitCode {
+    // Started with nothing after the program name (a double-click): open the window.
+    if std::env::args_os().len() <= 1 {
+        return match mcap2mp4::init().and_then(|()| mcap2mp4::gui::run(Vec::new())) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mcap2mp4: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(e) => {
@@ -74,15 +92,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             end,
             split_gb,
         } => {
-            let out_dir = out.unwrap_or_else(|| {
-                let first = &inputs[0];
-                let base = if first.is_dir() {
-                    first.as_path()
-                } else {
-                    first.parent().unwrap_or(first)
-                };
-                base.join("mp4")
-            });
+            let out_dir = out.unwrap_or_else(|| convert::default_out_dir(&inputs));
             let split_bytes = match split_gb {
                 Some(gb) if gb > 0.0 => {
                     // The MP4's own index adds a little on top of the video, so aim lower.
@@ -101,7 +111,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let summary = convert::convert(
                 &inputs,
                 &options,
-                &mut |line| println!("{line}"),
+                &mut |event| {
+                    if let Event::Log(line) = event {
+                        println!("{line}");
+                    }
+                },
                 &AtomicBool::new(false),
             )?;
             Ok(if summary.failed == 0 {
@@ -109,6 +123,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+        Command::Window { inputs } => {
+            mcap2mp4::gui::run(inputs)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Info { inputs } => {
             for path in convert::find_recordings(&inputs)? {

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mcap2mp4</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="bar toolbar" data-tauri-drag-region>
+  <div class="window-title" data-tauri-drag-region>mcap2mp4</div>
+  <div class="toolbar-actions">
+    <button id="add-folder" class="button quiet">Add Folder…</button>
+    <button id="add-files" class="button quiet">Add Files…</button>
+    <button id="about" class="button quiet icon" aria-label="About mcap2mp4" title="About mcap2mp4">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v4"/><circle class="dot" cx="8" cy="5" r=".55"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="content">
+  <section id="empty" class="empty">
+    <svg class="empty-art" viewBox="0 0 96 72" aria-hidden="true">
+      <rect x="10" y="12" width="76" height="48" rx="9"/>
+      <path d="M42 27.5v17l14-8.5z"/>
+      <path d="M22 12v48M74 12v48"/>
+    </svg>
+    <h1>Drop recordings here</h1>
+    <p>Drop a folder of .mcap recordings, or single files. Each camera becomes one video.</p>
+    <div class="empty-actions">
+      <button id="choose-folder" class="button primary">Choose Folder…</button>
+      <button id="choose-files" class="button">Choose Files…</button>
+    </div>
+  </section>
+
+  <section id="reading" class="empty" hidden>
+    <div class="spinner" aria-hidden="true"></div>
+    <h1>Reading recordings</h1>
+    <p id="reading-count">Looking for cameras</p>
+    <div class="empty-actions"><button id="stop-reading" class="button">Stop</button></div>
+  </section>
+
+  <section id="list" hidden>
+    <div class="summary">
+      <div>
+        <h1 id="headline"></h1>
+        <p id="subline"></p>
+      </div>
+      <button id="clear" class="button quiet">Remove All</button>
+    </div>
+    <ul id="cameras" class="cameras"></ul>
+    <div id="problems" class="problems" hidden>
+      <h2 id="problems-title"></h2>
+      <ul id="problem-list"></ul>
+    </div>
+    <details id="details" class="details" hidden>
+      <summary>What was done</summary>
+      <pre id="log"></pre>
+    </details>
+  </section>
+</main>
+
+<footer id="footer" class="bar footer" hidden>
+  <div class="destination">
+    <span class="caption">Save to</span>
+    <button id="out-dir" class="button path">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 4.5a1.5 1.5 0 0 1 1.5-1.5h2.6l1.4 1.5h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5z"/></svg>
+      <span id="out-dir-name"></span>
+    </button>
+    <button id="open-options" class="button">Options…</button>
+    <span id="options-note" class="caption"></span>
+  </div>
+  <div class="actions">
+    <div id="progress" class="progress" hidden>
+      <div class="track"><div id="progress-fill" class="fill"></div></div>
+      <span id="progress-text" class="caption"></span>
+    </div>
+    <span id="outcome" class="caption"></span>
+    <button id="cancel" class="button" hidden>Cancel</button>
+    <button id="show" class="button" hidden></button>
+    <button id="convert" class="button primary"></button>
+  </div>
+</footer>
+
+<div id="drop-hint" class="drop-hint" hidden><div>Drop to add recordings</div></div>
+
+<dialog id="options" class="sheet">
+  <form method="dialog">
+    <h2>Options</h2>
+    <label class="option">
+      <input type="checkbox" id="join">
+      <span><strong>One video per camera</strong><small>A camera's recordings are joined into one video. Turn off to get one video per recording file.</small></span>
+    </label>
+    <label class="option">
+      <input type="checkbox" id="split">
+      <span><strong>Split large videos</strong><small>Start a new file before a video passes <input type="number" id="split-gb" min="0.1" step="0.1" value="1"> GB. Useful when a chat app limits file size.</small></span>
+    </label>
+    <label class="option">
+      <input type="checkbox" id="range">
+      <span><strong>Only part of the recording</strong><small>Keep the video between two times, in UTC.</small></span>
+    </label>
+    <div id="range-fields" class="range-fields" hidden>
+      <label>From <input type="text" id="start" spellcheck="false" autocomplete="off"></label>
+      <label>To <input type="text" id="end" spellcheck="false" autocomplete="off"></label>
+      <p id="range-problem" class="problem-text" hidden></p>
+    </div>
+    <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
+  </form>
+</dialog>
+
+<dialog id="about-sheet" class="sheet about">
+  <form method="dialog">
+    <h2>mcap2mp4</h2>
+    <p id="about-version" class="caption"></p>
+    <p>Turns MCAPs into videos.</p>
+    <h3>FFmpeg</h3>
+    <p id="about-ffmpeg"></p>
+    <p class="caption" id="about-ffmpeg-build"></p>
+    <details>
+      <summary>FFmpeg licence text</summary>
+      <pre id="about-license"></pre>
+    </details>
+    <div class="sheet-actions"><button class="button primary" value="done" autofocus>Done</button></div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -56,6 +56,28 @@ pub struct Summary {
     pub empty: usize,
 }
 
+/// What [`convert`] reports while it runs.
+pub enum Event<'a> {
+    /// A line for the person watching.
+    Log(&'a str),
+    /// How many of the recordings have been read.
+    Progress { done: usize, total: usize },
+}
+
+/// Where videos go when no folder is chosen: an `mp4` folder next to the first input.
+pub fn default_out_dir(inputs: &[PathBuf]) -> PathBuf {
+    let first = inputs
+        .first()
+        .map(PathBuf::as_path)
+        .unwrap_or(Path::new("."));
+    let base = if first.is_dir() {
+        first
+    } else {
+        first.parent().unwrap_or(first)
+    };
+    base.join("mp4")
+}
+
 /// Returned by [`convert`] when the cancel flag was set. Nothing partial is left behind.
 #[derive(Debug)]
 pub struct Cancelled;
@@ -303,7 +325,7 @@ impl Track {
 
 struct Run<'a> {
     options: &'a Options,
-    log: &'a mut dyn FnMut(&str),
+    report: &'a mut dyn FnMut(Event),
     rows: Vec<Row>,
     outputs: Vec<PathBuf>,
     used_names: HashSet<String>,
@@ -313,8 +335,12 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn say(&mut self, line: &str) {
+        (self.report)(Event::Log(line));
+    }
+
     fn problem(&mut self, camera: &str, status: String) {
-        (self.log)(&format!("    {status}"));
+        self.say(&format!("    {status}"));
         self.rows.push(Row {
             camera: camera.to_string(),
             start: None,
@@ -382,7 +408,7 @@ impl Run<'_> {
             let megabytes = std::fs::metadata(&path)
                 .map(|m| m.len() as f64 / 1e6)
                 .unwrap_or(0.0);
-            (self.log)(&format!(
+            self.say(&format!(
                 "    -> {file_name} ({} frames, {:.1}s, {megabytes:.1} MB)",
                 part.frames,
                 (part.latest - part.earliest) as f64 / 1e9
@@ -398,7 +424,7 @@ impl Run<'_> {
             self.converted += 1;
         }
         if track.skipped > 0 {
-            (self.log)(&format!(
+            self.say(&format!(
                 "    note: {} frames were left out because no keyframe came before them",
                 track.skipped
             ));
@@ -412,26 +438,21 @@ impl Run<'_> {
 type TrackKey = (PathBuf, String);
 
 /// Converts `inputs` (recordings, or folders of them) into MP4 files in the output folder
-/// and writes a manifest listing them. `log` receives progress lines. Setting `cancel`
+/// and writes a manifest listing them. `report` receives progress. Setting `cancel`
 /// stops the run and removes unfinished files.
 pub fn convert(
     inputs: &[PathBuf],
     options: &Options,
-    log: &mut dyn FnMut(&str),
+    report: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Result<Summary> {
     let files = find_recordings(inputs)?;
     std::fs::create_dir_all(&options.out_dir)
         .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
-    log(&format!(
-        "Converting {} recording(s) into {}",
-        files.len(),
-        options.out_dir.display()
-    ));
 
     let mut run = Run {
         options,
-        log,
+        report,
         rows: Vec::new(),
         outputs: Vec::new(),
         used_names: HashSet::new(),
@@ -439,11 +460,16 @@ pub fn convert(
         failed: 0,
         empty: 0,
     };
+    run.say(&format!(
+        "Converting {} recording(s) into {}",
+        files.len(),
+        options.out_dir.display()
+    ));
     let mut tracks: BTreeMap<TrackKey, Track> = BTreeMap::new();
     let mut next_id = 0;
 
     let mut work = || -> Result<()> {
-        for path in &files {
+        for (index, path) in files.iter().enumerate() {
             let name = path
                 .file_name()
                 .unwrap_or_default()
@@ -478,7 +504,7 @@ pub fn convert(
                 Err(e) if e.is::<Cancelled>() => return Err(e),
                 Err(e) if write_error.is_some() => return Err(e),
                 Err(e) => {
-                    (run.log)(&format!("{name}: cannot be read"));
+                    run.say(&format!("{name}: cannot be read"));
                     run.failed += 1;
                     run.problem("", format!("FAILED - {name}: {e:#}"));
                 }
@@ -488,7 +514,7 @@ pub fn convert(
                     } else {
                         ""
                     };
-                    (run.log)(&format!("{name}: {} video frames{cut}", read.frames));
+                    run.say(&format!("{name}: {} video frames{cut}", read.frames));
                     if read.frames == 0 {
                         run.empty += 1;
                         run.problem("", format!("EMPTY - {name} has no camera video in it"));
@@ -499,6 +525,10 @@ pub fn convert(
                     }
                 }
             }
+            (run.report)(Event::Progress {
+                done: index + 1,
+                total: files.len(),
+            });
             if !options.join {
                 let base = naming::output_base(&name);
                 let several = tracks.len() > 1;
@@ -526,11 +556,11 @@ pub fn convert(
     }
 
     let manifest = write_manifest(&options.out_dir, &mut run.rows)?;
-    (run.log)(&format!(
+    run.say(&format!(
         "Done. {} video(s) written, {} failed, {} empty.",
         run.converted, run.failed, run.empty
     ));
-    (run.log)(&format!("Manifest: {}", manifest.display()));
+    run.say(&format!("Manifest: {}", manifest.display()));
     Ok(Summary {
         rows: run.rows,
         outputs: run.outputs,
