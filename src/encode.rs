@@ -36,6 +36,8 @@ pub struct Reencoder {
     stream_time_base: ff::Rational,
     start: u64,
     first_ns: Option<u64>,
+    /// Pictures decoded only to reach the start asked for.
+    before_start: u64,
     last_at: Option<i64>,
     /// The newest decoded picture waits for the next one: its duration is the gap to it.
     held: Option<ff::frame::Video>,
@@ -87,6 +89,7 @@ impl Reencoder {
             stream_time_base: (1, TIMESCALE).into(),
             start,
             first_ns: None,
+            before_start: 0,
             last_at: None,
             held: None,
             durations: HashMap::new(),
@@ -101,11 +104,22 @@ impl Reencoder {
         })
     }
 
+    /// Starts the video at `time` (nanoseconds, the clock `write` is given): frames before
+    /// it are decoded, so the pictures from `time` on can be, but not encoded. Call before
+    /// the first `write`.
+    pub fn play_from(&mut self, time: u64) {
+        self.first_ns = Some(time);
+    }
+
     /// Takes one recorded frame, shown at `log_time` (nanoseconds), in playing order.
     pub fn write(&mut self, log_time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
         let first = *self.first_ns.get_or_insert(log_time);
         let time_base = (1, TIMESCALE).into();
-        let mut at = mp4out::ticks(time_base, log_time.saturating_sub(first));
+        let mut at = if log_time >= first {
+            mp4out::ticks(time_base, log_time - first)
+        } else {
+            -mp4out::ticks(time_base, first - log_time)
+        };
         if let Some(previous) = self.last_at {
             at = at.max(previous + 1);
         }
@@ -177,7 +191,9 @@ impl Reencoder {
         self.output
             .write_trailer()
             .context("cannot finish the MP4 file")?;
-        Ok(self.frames_in.saturating_sub(self.frames_encoded))
+        Ok(self
+            .frames_in
+            .saturating_sub(self.frames_encoded + self.before_start))
     }
 
     fn take_decoded(&mut self) -> Result<()> {
@@ -197,6 +213,11 @@ impl Reencoder {
             let Some(pts) = picture.pts() else {
                 continue;
             };
+            if pts < 0 {
+                // Before the start asked for (see play_from): needed only to decode from.
+                self.before_start += 1;
+                continue;
+            }
             let shape = (picture.format(), picture.width(), picture.height());
             if *self.input.get_or_insert(shape) != shape {
                 // Settings changes start a new part before this point, so this is damage.

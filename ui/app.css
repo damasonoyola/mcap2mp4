@@ -287,7 +287,8 @@ main {
 
 /* Viewer: the cameras fill the space between the two bars. */
 
-main.viewing { padding: var(--toolbar-height) 0 var(--footer-height); overflow: hidden; }
+/* The transport bar's height is measured, since it has one row or two. */
+main.viewing { padding: var(--toolbar-height) 0 var(--transport-height, var(--footer-height)); overflow: hidden; }
 
 .viewer { height: 100%; }
 
@@ -354,13 +355,22 @@ main.viewing { padding: var(--toolbar-height) 0 var(--footer-height); overflow: 
 .tile-save:disabled { opacity: 0.45; }
 .tile-save:disabled:hover { background: rgba(0, 0, 0, 0.55); }
 
-.transport { justify-content: flex-start; gap: 12px; }
-.clock { min-width: 8ch; font-weight: 500; }
+.transport { height: auto; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 16px; }
+.transport-row { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.clock { min-width: 8ch; font-weight: 500; white-space: nowrap; }
 .timeline { flex: 1; min-width: 60px; position: relative; display: flex; align-items: center; }
 #timeline { width: 100%; margin: 0; accent-color: var(--accent); }
-/* The part marked for a clip, drawn under the timeline. */
-.clip-range { position: absolute; bottom: -7px; height: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
-.clip-buttons { display: flex; gap: 4px; padding-left: 8px; border-left: 1px solid var(--line); }
+/* The clips marked, drawn under the timeline; the selected one has handles to drag. */
+.clip-bands { position: absolute; left: 0; right: 0; bottom: -10px; height: 8px; }
+.clip-band { position: absolute; top: 2px; height: 4px; border-radius: 2px; cursor: pointer;
+  background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.clip-band.selected { top: 1px; height: 6px; background: var(--accent); }
+.clip-handle { position: absolute; top: -4px; width: 7px; height: 14px; margin-left: -3.5px;
+  border-radius: 2px; background: var(--accent); box-shadow: 0 0 0 1.5px Canvas; cursor: ew-resize; touch-action: none; }
+.clip-handle.end { left: 100%; }
+.clip-join { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+.clip-buttons { gap: 6px; }
+.clip-spacer { flex: 1; }
 .button svg .solid { fill: currentColor; stroke: none; }
 select.button { -webkit-appearance: none; appearance: none; text-align: center; }
 
@@ -368,7 +378,7 @@ select.button { -webkit-appearance: none; appearance: none; text-align: center; 
 .saved-note {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--footer-height) + 14px);
+  bottom: calc(var(--transport-height, var(--footer-height)) + 14px);
   transform: translateX(-50%);
   z-index: 3;
   display: flex;

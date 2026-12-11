@@ -23,10 +23,16 @@ pub struct Mp4Info {
     pub width: u32,
     pub height: u32,
     pub frames: u64,
-    /// When the first frame was recorded, if the file says. Whole seconds: that is all an
-    /// MP4 header can hold (see `mp4out`), so a frame's `time` can be off by up to a second
-    /// from when it was recorded, while the gaps between frames stay exact.
+    /// When the video starts playing, if the file says: exact for MP4s this program writes
+    /// (see `mp4out::start_metadata`), whole seconds for others.
     pub start: Option<u64>,
+}
+
+/// When an MP4's video starts playing, without reading its frames (see `Mp4Info::start`).
+pub fn start_of(path: &Path) -> Result<Option<u64>> {
+    let input = ff::format::input(path)
+        .with_context(|| format!("cannot open {}; is it a video file?", path.display()))?;
+    Ok(crate::mp4out::start_of(&input.metadata()))
 }
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -259,11 +265,13 @@ fn open_video(path: &Path) -> Result<Opened> {
     })
 }
 
-/// A packet's time in nanoseconds from the first packet's.
-fn nanoseconds(time_base: ff::Rational, ticks: i64, first_ticks: &mut Option<i64>) -> u64 {
-    let since_first = (ticks - *first_ticks.get_or_insert(ticks)).max(0);
-    (i128::from(since_first) * i128::from(time_base.numerator()) * 1_000_000_000
-        / i128::from(time_base.denominator())) as u64
+/// A packet's time in nanoseconds since 1970: `start` (when the file says its video starts
+/// playing; 0 if it does not say) plus the packet's time. Frames a clip keeps only to decode
+/// from come before its start, with negative times (see `Mp4Writer::play_from`).
+fn nanoseconds(time_base: ff::Rational, ticks: i64, start: u64) -> u64 {
+    let ns = i128::from(ticks) * i128::from(time_base.numerator()) * 1_000_000_000
+        / i128::from(time_base.denominator());
+    (i128::from(start) + ns).clamp(0, i128::from(u64::MAX)) as u64
 }
 
 /// Where one frame is in the file, so it can be fetched later without keeping it.
@@ -297,7 +305,6 @@ pub fn index_mp4(
     let file_length = std::fs::metadata(path)
         .with_context(|| format!("cannot read {}", path.display()))?
         .len();
-    let mut first_ticks = None;
     let mut frames = 0u64;
     let mut scratch = Vec::new();
     for (stream, packet) in input.packets() {
@@ -322,7 +329,7 @@ pub fn index_mp4(
             })?;
         let ticks = packet.pts().or(packet.dts()).unwrap_or(0);
         on_sample(Mp4Sample {
-            time: start.unwrap_or(0) + nanoseconds(time_base, ticks, &mut first_ticks),
+            time: nanoseconds(time_base, ticks, start.unwrap_or(0)),
             keyframe,
             leading: layout.h265 && crate::h265::needs_pictures_before_keyframe(&scratch),
             offset,
@@ -352,7 +359,6 @@ pub fn read_mp4(path: &Path, mut on_frame: impl FnMut(Mp4Frame) -> Result<()>) -
         layout,
         start,
     } = open_video(path)?;
-    let mut first_ticks = None;
     let mut frames = 0u64;
     let mut data = Vec::new();
     for (stream, packet) in input.packets() {
@@ -367,7 +373,7 @@ pub fn read_mp4(path: &Path, mut on_frame: impl FnMut(Mp4Frame) -> Result<()>) -
         };
         let ticks = packet.pts().or(packet.dts()).unwrap_or(0);
         on_frame(Mp4Frame {
-            time: start.unwrap_or(0) + nanoseconds(time_base, ticks, &mut first_ticks),
+            time: nanoseconds(time_base, ticks, start.unwrap_or(0)),
             keyframe,
             data: &data,
         })?;

@@ -22,7 +22,7 @@ const state = {
   readingCount: null,   // [done, total] while reading
   scan: null,           // what the recordings hold
   scanError: null,
-  clip: { start: null, end: null, saving: false },   // the part marked in the viewer
+  clips: newClips(),    // the parts marked in the viewer
   out: { path: '', chosen: false },   // where this set's videos go; chosen = picked for this set
   options: { join: true, split: false, splitGb: 1, range: false, start: '', end: '', smaller: false, codec: 'h265' },
   rangeDefault: { start: '', end: '' },  // what the range fields were last filled with
@@ -166,7 +166,7 @@ async function read() {
   }
   state.reading = false;
   if (changed) state.out = await invoke('out_dir');
-  if (changed) state.clip = { start: null, end: null, saving: false };
+  if (changed) state.clips = newClips();
   if (changed) await Viewer.open(state.scan);
   else if (!state.scan) Viewer.close();
   Viewer.setActive(state.tab === 'view' && Boolean(state.scan));
@@ -447,55 +447,155 @@ function timelineMoment() {
   return startMs + Number($('timeline').value) * (endMs - startMs);
 }
 
-// Marking a part of the recordings and saving it as videos, one per camera.
+// Marking parts of the recordings and saving them as videos. Each clip is a band under the
+// timeline; the selected one has handles that can be dragged, and while one is dragged
+// every camera shows the frame at the handle.
 
-function renderClip() {
-  const { start, end, saving } = state.clip;
-  const { startMs, endMs } = Viewer.state;
-  $('clip-start').textContent = start === null ? 'Set Start' : `Start ${utcClock(start)}`;
-  $('clip-end').textContent = end === null ? 'Set End' : `End ${utcClock(end)}`;
-  // Clips are cut from recordings; with only videos open there is nothing to cut from.
-  const recordings = Boolean(state.scan) && state.scan.cameras.some(camera => camera.kind !== 'video');
-  document.querySelector('.clip-buttons').hidden = !recordings;
-  $('save-clip').disabled = saving || start === null || end === null;
-  $('save-clip').textContent = saving ? 'Saving…' : 'Save Clip';
-  const bar = $('clip-range');
-  bar.hidden = start === null || end === null || endMs <= startMs;
-  if (!bar.hidden) {
-    bar.style.left = `${(100 * (start - startMs)) / (endMs - startMs)}%`;
-    bar.style.width = `${(100 * (end - start)) / (endMs - startMs)}%`;
-  }
+function newClips() {
+  return { ranges: [], selected: null, join: false, saving: false };
 }
 
-// A start at or after the end (or an end at or before the start) clears the other mark,
-// so the two always describe a real stretch of time.
+const CLIP_MS = 10000;      // a new clip's length
+const SHORTEST_MS = 100;    // a clip is never shorter than this
+
+function recordingsOpen() {
+  // Clips are cut from recordings; with only videos open there is nothing to cut from.
+  return Boolean(state.scan) && state.scan.cameras.some(camera => camera.kind !== 'video');
+}
+
+function renderClip() {
+  const { ranges, selected, saving } = state.clips;
+  const { startMs, endMs } = Viewer.state;
+  document.querySelector('.clip-buttons').hidden = !recordingsOpen();
+  // The bar has one row or two; the cameras and the saved note sit above it.
+  const bar = $('transport');
+  if (!bar.hidden) document.documentElement.style.setProperty('--transport-height', `${bar.offsetHeight}px`);
+  const range = selected === null ? null : ranges[selected];
+  $('clip-start').textContent = range ? `Start ${utcClock(range.start)}` : 'Set Start';
+  $('clip-end').textContent = range ? `End ${utcClock(range.end)}` : 'Set End';
+  $('clip-remove').hidden = !range;
+  $('clip-join-box').hidden = ranges.length < 2;
+  $('clip-join').checked = state.clips.join;
+  $('save-clip').disabled = saving || ranges.length === 0;
+  $('save-clip').textContent = saving ? 'Saving…' : ranges.length > 1 ? `Save ${ranges.length} Clips` : 'Save Clip';
+  const host = $('clip-bands');
+  host.replaceChildren();
+  if (endMs <= startMs) return;
+  const at = ms => `${(100 * (ms - startMs)) / (endMs - startMs)}%`;
+  ranges.forEach((r, index) => {
+    const band = el('div', index === selected ? 'clip-band selected' : 'clip-band');
+    band.style.left = at(r.start);
+    band.style.width = `calc(${at(r.end)} - ${at(r.start)})`;
+    band.title = `${utcClock(r.start)} to ${utcClock(r.end)}`;
+    band.onpointerdown = event => {
+      if (event.target !== band) return;
+      selectClip(index);
+      Viewer.seek(r.start);
+    };
+    if (index === selected) {
+      for (const which of ['start', 'end']) {
+        const handle = el('span', `clip-handle ${which}`);
+        handle.title = which === 'start' ? 'Drag to move the start' : 'Drag to move the end';
+        handle.onpointerdown = event => dragHandle(event, index, which);
+        band.append(handle);
+      }
+    }
+    host.append(band);
+  });
+}
+
+function selectClip(index) {
+  state.clips.selected = index;
+  renderClip();
+}
+
+// Moves one end of a clip to `ms`, keeping the clip inside the recordings and at least
+// SHORTEST_MS long.
+function moveClipEnd(range, which, ms) {
+  const { startMs, endMs } = Viewer.state;
+  if (which === 'start') range.start = Math.max(startMs, Math.min(ms, range.end - SHORTEST_MS));
+  else range.end = Math.min(endMs, Math.max(ms, range.start + SHORTEST_MS));
+}
+
+// Dragging a handle moves that end of the clip and shows its frame on every camera. The
+// bands are redrawn as it moves, replacing the handle, so the drag is followed on the
+// window rather than on the handle.
+function dragHandle(event, index, which) {
+  event.preventDefault();
+  event.stopPropagation();
+  const wasPlaying = Viewer.state.playing;
+  Viewer.pause();
+  const box = $('clip-bands').getBoundingClientRect();
+  const range = state.clips.ranges[index];
+  const move = e => {
+    const { startMs, endMs } = Viewer.state;
+    const t = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+    moveClipEnd(range, which, startMs + t * (endMs - startMs));
+    Viewer.seek(range[which]);
+    renderClip();
+  };
+  const end = () => {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    if (wasPlaying) Viewer.play();
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
+
+// A new clip at the moment shown, CLIP_MS long or to the end of the recordings.
+function addClip() {
+  const { nowMs, startMs, endMs } = Viewer.state;
+  let start = nowMs;
+  const end = Math.min(endMs, start + CLIP_MS);
+  if (end - start < SHORTEST_MS) start = Math.max(startMs, end - CLIP_MS);
+  state.clips.ranges.push({ start, end });
+  selectClip(state.clips.ranges.length - 1);
+}
+
+// Sets the selected clip's start or end to the moment shown; with no clip selected, makes
+// one there first.
 function markClip(which) {
+  if (state.clips.selected === null) addClip();
+  const range = state.clips.ranges[state.clips.selected];
   const now = Viewer.state.nowMs;
-  const clip = state.clip;
-  if (which === 'start') {
-    clip.start = now;
-    if (clip.end !== null && clip.end <= now) clip.end = null;
-  } else {
-    clip.end = now;
-    if (clip.start !== null && clip.start >= now) clip.start = null;
-  }
+  const length = range.end - range.start;
+  // Moving an end past the other moves the other along, so the clip keeps its length.
+  if (which === 'start' && now >= range.end) range.end = Math.min(Viewer.state.endMs, now + length);
+  if (which === 'end' && now <= range.start) range.start = Math.max(Viewer.state.startMs, now - length);
+  moveClipEnd(range, which, now);
+  renderClip();
+}
+
+function removeClip() {
+  const { selected, ranges } = state.clips;
+  if (selected === null) return;
+  ranges.splice(selected, 1);
+  state.clips.selected = null;
   renderClip();
 }
 
 async function saveClip() {
-  const clip = state.clip;
-  if (clip.saving || clip.start === null || clip.end === null) return;
-  clip.saving = true;
+  const clips = state.clips;
+  if (clips.saving || clips.ranges.length === 0) return;
+  clips.saving = true;
   renderClip();
   try {
-    const result = await invoke('save_clip', { startMs: clip.start, endMs: clip.end });
+    const { smaller, codec } = state.options;
+    const result = await invoke('save_clips', {
+      ranges: clips.ranges.map(r => [r.start, r.end]),
+      join: clips.join && clips.ranges.length > 1,
+      smaller: smaller ? { codec } : null,
+    });
     const saved = result.videos.length;
-    const text = saved ? `${plural(saved, 'clip', 'clips')} saved` : `No clip was saved: ${result.problems[0] || 'no video in that part'}`;
+    const text = saved ? `${plural(saved, 'video', 'videos')} saved` : `Nothing was saved: ${result.problems[0] || 'no video in those parts'}`;
     showNote(text, saved ? result.videos[0].path : null);
   } catch (problem) {
-    showNote(`The clip could not be saved: ${problem}`, null);
+    showNote(`The clips could not be saved: ${problem}`, null);
   }
-  clip.saving = false;
+  clips.saving = false;
   renderClip();
 }
 
@@ -653,8 +753,11 @@ for (const speed of Viewer.SPEEDS) $('speed').add(new Option(`${speed}×`, speed
 Viewer.onChange(renderTransport);
 $('play').onclick = () => Viewer.toggle();
 $('save-picture').onclick = () => savePictures();
+$('clip-add').onclick = addClip;
 $('clip-start').onclick = () => markClip('start');
 $('clip-end').onclick = () => markClip('end');
+$('clip-remove').onclick = removeClip;
+$('clip-join').onchange = () => { state.clips.join = $('clip-join').checked; };
 $('save-clip').onclick = saveClip;
 Viewer.onSavePicture(camera => savePictures(camera));
 $('speed').onchange = () => Viewer.setSpeed(Number($('speed').value));
@@ -678,6 +781,9 @@ document.addEventListener('keydown', event => {
   else if (event.key === 'ArrowLeft') Viewer.step(-step);
   else if (event.key === 'ArrowRight') Viewer.step(step);
   else if (event.key === 'Escape') Viewer.leaveSolo();
+  else if ((event.key === 'i' || event.key === 'I') && recordingsOpen()) markClip('start');
+  else if ((event.key === 'o' || event.key === 'O') && recordingsOpen()) markClip('end');
+  else if ((event.key === 'Delete' || event.key === 'Backspace') && state.clips.selected !== null) removeClip();
   else return;
   event.preventDefault();
 });
@@ -734,11 +840,18 @@ invoke('start').then(async start => {
     await check('playing');
     // Mark three seconds and save them as a clip.
     Viewer.pause();
-    state.clip.start = Viewer.state.nowMs - 3200;
-    state.clip.end = Viewer.state.nowMs - 200;
+    state.clips.ranges = [{ start: Viewer.state.nowMs - 3200, end: Viewer.state.nowMs - 200 }];
     await saveClip();
     const settings = await invoke('settings');
     invoke('page_error', { message: `clip check: ${$('saved-text').textContent}; out: ${JSON.stringify(state.out)}; settings: ${JSON.stringify(settings)}` });
+    // Two clips, one selected (so its handles show), saved as one video per camera.
+    const now = Viewer.state.nowMs;
+    state.clips = { ...newClips(), ranges: [{ start: now - 4000, end: now - 3000 }, { start: now - 2000, end: now - 1000 }], join: true };
+    selectClip(1);
+    const handles = document.querySelectorAll('.clip-handle').length;
+    const bands = document.querySelectorAll('.clip-band').length;
+    await saveClip();
+    invoke('page_error', { message: `joined clip check: ${$('saved-text').textContent}; bands ${bands}, handles ${handles}, button "${$('save-clip').textContent}"` });
     // Back on Convert, each camera's row should still have its thumbnail.
     setTab('convert');
     await wait(300);

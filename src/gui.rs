@@ -1,6 +1,7 @@
 //! The window: a web page (`ui/`) shown in the system's web view, with the engine behind
 //! it. The page asks for work through the commands here; nothing in it touches files.
 
+use crate::clips;
 use crate::convert::{self, Cancelled, Event, Options};
 use crate::library::Library;
 use crate::places::{Decoding, Places, Settings};
@@ -411,14 +412,28 @@ fn videos_and_problems(rows: Vec<convert::Row>, out_dir: &Path) -> (Vec<VideoVie
     (videos, problems)
 }
 
-/// Saves the part of the open recordings between two moments (milliseconds since 1970
-/// UTC) as videos, one per camera, in a `clips` folder inside the videos' folder. Each
-/// clip begins at the keyframe at or just before the start, so nothing is re-encoded.
+/// Saves the parts marked in the viewer (milliseconds since 1970 UTC, start and end) as
+/// videos in a `clips` folder inside the videos' folder: one per camera and part, or with
+/// `join` one per camera holding all its parts. Each plays from the moment its part starts.
+/// `smaller` re-encodes them as Convert would.
 #[tauri::command(async)]
-fn save_clip(session: State<Session>, start_ms: f64, end_ms: f64) -> Result<JobResult, String> {
-    if !(start_ms >= 0.0 && end_ms > start_ms) {
-        return Err("the end of the clip must be after its start".into());
-    }
+fn save_clips(
+    session: State<Session>,
+    ranges: Vec<[f64; 2]>,
+    join: bool,
+    smaller: Option<Smaller>,
+) -> Result<JobResult, String> {
+    let ranges = ranges
+        .iter()
+        .map(|&[start_ms, end_ms]| {
+            if start_ms >= 0.0 && end_ms > start_ms {
+                Ok(((start_ms * 1e6) as u64, end_of_millisecond(end_ms)))
+            } else {
+                Err("a clip must end after it starts".to_string())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let reencode = reencode_for(smaller.as_ref())?;
     let (inputs, out_dir) = {
         let places = session.places.lock().unwrap();
         // Videos that are open are already videos; clips are cut from the recordings.
@@ -427,18 +442,18 @@ fn save_clip(session: State<Session>, start_ms: f64, end_ms: f64) -> Result<JobR
             places.out_dir().join("clips"),
         )
     };
-    let options = Options {
-        out_dir,
-        join: true,
-        start: Some((start_ms * 1e6) as u64),
-        end: Some((end_ms * 1e6) as u64),
-        split_bytes: None,
-        reencode: None,
-    };
     session.cancel.store(false, Ordering::Relaxed);
-    let summary = convert::convert(&inputs, &options, &mut |_| {}, &session.cancel)
-        .map_err(|e| format!("{e:#}"))?;
-    let (videos, problems) = videos_and_problems(summary.rows, &options.out_dir);
+    let summary = clips::save(
+        &inputs,
+        &ranges,
+        &out_dir,
+        reencode,
+        join,
+        &mut |_| {},
+        &session.cancel,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let (videos, problems) = videos_and_problems(summary.rows, &out_dir);
     session
         .revealable
         .lock()
@@ -447,10 +462,15 @@ fn save_clip(session: State<Session>, start_ms: f64, end_ms: f64) -> Result<JobR
         .extend(videos.iter().map(|v| PathBuf::from(&v.path)));
     Ok(JobResult {
         cancelled: false,
-        out_dir: text(&options.out_dir),
+        out_dir: text(&out_dir),
         videos,
         problems,
     })
+}
+
+/// The last nanosecond of the millisecond `ms` falls in, so a part's last frame is kept.
+fn end_of_millisecond(ms: f64) -> u64 {
+    ((ms.floor() + 1.0) * 1e6) as u64 - 1
 }
 
 /// Saves a picture taken in the viewer. The body is the PNG; the headers say which camera
@@ -738,7 +758,7 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
             camera_frames,
             convert_recordings,
             save_picture,
-            save_clip,
+            save_clips,
             out_dir,
             choose_out_dir,
             use_default_out_dir,

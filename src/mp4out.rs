@@ -163,7 +163,13 @@ impl Mp4Writer {
     /// order; a time that does not move forward is nudged to the next tick.
     pub fn write(&mut self, log_time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
         let first = *self.first_ns.get_or_insert(log_time);
-        let mut at = self.ticks(log_time.saturating_sub(first));
+        // Frames before the playing start get negative times; FFmpeg turns that into an
+        // edit list, so they are decoded but not shown.
+        let mut at = if log_time >= first {
+            self.ticks(log_time - first)
+        } else {
+            -self.ticks(first - log_time)
+        };
         if let Some((mut previous, previous_at)) = self.pending.take() {
             at = at.max(previous_at + 1);
             previous.set_duration(at - previous_at);
@@ -182,6 +188,13 @@ impl Mp4Writer {
         self.frames += 1;
         self.bytes += frame.len() as u64;
         Ok(())
+    }
+
+    /// Plays the video from `time` (nanoseconds, the clock `write` is given): frames before
+    /// it are kept, because the frames at `time` are decoded from them, but players start
+    /// at `time` (the MP4's edit list says so). Call before the first `write`.
+    pub fn play_from(&mut self, time: u64) {
+        self.first_ns = Some(time);
     }
 
     pub fn frames(&self) -> u64 {

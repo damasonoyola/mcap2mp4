@@ -89,6 +89,7 @@
 </footer>
 
 <footer id="transport" class="bar footer transport" hidden>
+  <div class="transport-row">
   <button id="play" class="button icon" aria-label="Play">
     <svg id="play-icon" viewBox="0 0 16 16" aria-hidden="true"><path class="solid" d="M4.5 2.8v10.4L13 8z"/></svg>
     <svg id="pause-icon" viewBox="0 0 16 16" aria-hidden="true" hidden><path class="solid" d="M4 3h3v10H4zM9 3h3v10H9z"/></svg>
@@ -96,16 +97,21 @@
   <span id="clock" class="clock"></span>
   <div class="timeline">
     <input id="timeline" type="range" min="0" max="1" step="any" value="0" aria-label="Moment shown">
-    <div id="clip-range" class="clip-range" hidden></div>
+    <div id="clip-bands" class="clip-bands"></div>
   </div>
   <span id="clock-end" class="caption"></span>
   <select id="speed" class="button" aria-label="Playback speed"></select>
   <button id="save-picture" class="button">Save Picture</button>
-  <span class="clip-buttons">
-    <button id="clip-start" class="button" title="Start the clip at the moment shown">Set Start</button>
-    <button id="clip-end" class="button" title="End the clip at the moment shown">Set End</button>
+  </div>
+  <div class="transport-row clip-buttons">
+    <button id="clip-add" class="button" title="Mark a clip at the moment shown">New Clip</button>
+    <button id="clip-start" class="button" title="Start the selected clip at the moment shown (I)">Set Start</button>
+    <button id="clip-end" class="button" title="End the selected clip at the moment shown (O)">Set End</button>
+    <button id="clip-remove" class="button quiet" title="Remove the selected clip (Delete)">Remove</button>
+    <span class="clip-spacer"></span>
+    <label id="clip-join-box" class="clip-join" title="Put each camera's clips back to back in one video"><input type="checkbox" id="clip-join"> One video</label>
     <button id="save-clip" class="button" disabled>Save Clip</button>
-  </span>
+  </div>
 </footer>
 
 <div id="saved-note" class="saved-note" hidden>

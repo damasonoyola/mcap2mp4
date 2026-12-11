@@ -257,6 +257,9 @@ trait Backend {
 /// One MP4 file being written.
 trait Sink {
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()>;
+    /// Plays the video from `time` (the clock `write` is given); frames before it only lead
+    /// up to it. Called before the first `write`.
+    fn play_from(&mut self, _time: u64) {}
     fn frames(&self) -> u64;
     fn bytes(&self) -> u64;
     /// Whether a new file must start with this keyframe to stay under `limit` bytes.
@@ -338,6 +341,7 @@ impl Backend for Ffmpeg {
                 sample: Vec::new(),
                 sample_bytes: 0,
                 writing: None,
+                play_from: None,
             }),
             Some(settings) => {
                 reencoding_sink(path, parameter_sets, info, start, settings, self.threads)?
@@ -422,6 +426,8 @@ struct Tuned {
     sample: Vec<(u64, Vec<u8>, bool)>,
     sample_bytes: u64,
     writing: Option<Writing>,
+    /// Where playing starts (see `Sink::play_from`), for every writer made.
+    play_from: Option<u64>,
 }
 
 impl Tuned {
@@ -444,14 +450,32 @@ impl Tuned {
             start,
             ..
         } = &self.file;
-        Reencoder::create(
+        let mut writer = Reencoder::create(
             path,
             parameter_sets,
             info,
             *start,
             self.fixed(crf),
             self.threads,
-        )
+        )?;
+        if let Some(time) = self.play_from {
+            writer.play_from(time);
+        }
+        Ok(writer)
+    }
+
+    fn copier(&self, path: &Path) -> Result<Mp4Writer> {
+        let FileSetup {
+            parameter_sets,
+            info,
+            start,
+            ..
+        } = &self.file;
+        let mut writer = Mp4Writer::create(path, parameter_sets, info, *start)?;
+        if let Some(time) = self.play_from {
+            writer.play_from(time);
+        }
+        Ok(writer)
     }
 
     /// Measures the sample, starts the writers, and hands them the sample.
@@ -461,14 +485,9 @@ impl Tuned {
             Ok(None) => Choice::Copy,
             Err(_) => Choice::Unmeasured,
         };
-        let FileSetup {
-            path,
-            parameter_sets,
-            info,
-            start,
-        } = &self.file;
+        let path = &self.file.path;
         let copy_file = self.side_file("copy");
-        let copy = Mp4Writer::create(&copy_file.0, parameter_sets, info, *start)?;
+        let copy = self.copier(&copy_file.0)?;
         let reencoded = match choice {
             Choice::Copy => None,
             Choice::Crf(crf) => Some(self.reencoder(path, crf)?),
@@ -492,14 +511,8 @@ impl Tuned {
     /// better, so a binary search over the range finds it in a few tries.
     fn measure(&self, frame_spacing_ns: u64) -> Result<Option<u8>> {
         let target = self.settings.target.expect("only made with a target");
-        let FileSetup {
-            parameter_sets,
-            info,
-            start,
-            ..
-        } = &self.file;
         let recorded = self.side_file("sample");
-        let mut copy = Mp4Writer::create(&recorded.0, parameter_sets, info, *start)?;
+        let mut copy = self.copier(&recorded.0)?;
         for (time, frame, keyframe) in &self.sample {
             copy.write(*time, frame, *keyframe)?;
         }
@@ -570,6 +583,10 @@ impl Writing {
 }
 
 impl Sink for Tuned {
+    fn play_from(&mut self, time: u64) {
+        self.play_from = Some(time);
+    }
+
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
         if let Some(writing) = self.writing.as_mut() {
             return writing.write(time, frame, keyframe);
@@ -724,6 +741,10 @@ impl Sink for Mp4Writer {
         Mp4Writer::write(self, time, frame, keyframe)
     }
 
+    fn play_from(&mut self, time: u64) {
+        Mp4Writer::play_from(self, time)
+    }
+
     fn frames(&self) -> u64 {
         Mp4Writer::frames(self)
     }
@@ -746,6 +767,10 @@ impl Sink for Mp4Writer {
 impl Sink for Reencoder {
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
         Reencoder::write(self, time, frame, keyframe)
+    }
+
+    fn play_from(&mut self, time: u64) {
+        Reencoder::play_from(self, time)
     }
 
     fn frames(&self) -> u64 {
@@ -796,6 +821,11 @@ impl Sink for SmallerOfTwo {
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
         self.copy.write(time, frame, keyframe)?;
         self.reencoded.write(time, frame, keyframe)
+    }
+
+    fn play_from(&mut self, time: u64) {
+        self.copy.play_from(time);
+        self.reencoded.play_from(time);
     }
 
     fn frames(&self) -> u64 {
@@ -879,6 +909,10 @@ struct Track {
     id: usize,
     /// The camera's video format, from its first frame.
     format: Option<Format>,
+    /// Where the video asked for starts, when frames before it lead up to it.
+    play_from: Option<u64>,
+    /// The part being written has reached the frame it plays from.
+    play_from_reached: bool,
     /// The part being written started (or resumed) at the last keyframe, so frames that
     /// refer to pictures before it are left out.
     fresh_start: bool,
@@ -923,6 +957,8 @@ impl Track {
             label,
             id,
             format: None,
+            play_from: None,
+            play_from_reached: false,
             fresh_start: false,
             setup: None,
             current: None,
@@ -1023,6 +1059,10 @@ impl Track {
         // asked for, never after it.
         let run_up = std::mem::take(&mut self.run_up);
         if !format.is_keyframe(frame.data) {
+            if !run_up.is_empty() {
+                // The video plays from this frame; the run-up only lets it be decoded.
+                self.play_from = Some(frame.log_time);
+            }
             for (log_time, data) in run_up {
                 self.write(backend, options, log_time, &data, ctx)?;
                 if self.problem.is_some() {
@@ -1145,13 +1185,25 @@ impl Track {
                 self.parts.len() + 1
             );
             let path = options.out_dir.join(name);
-            self.writer = Some(backend.create(&path, parameter_sets, info, log_time)?);
+            // A video cut from inside a recording plays from the frame asked for; the frames
+            // from the keyframe before it are in the file but not shown.
+            let start = self
+                .play_from
+                .take()
+                .filter(|&start| start > log_time)
+                .unwrap_or(log_time);
+            let mut writer = backend.create(&path, parameter_sets, info, start)?;
+            if start > log_time {
+                writer.play_from(start.saturating_add(self.shift));
+            }
+            self.writer = Some(writer);
+            self.play_from_reached = start <= log_time;
             self.fresh_start = true;
             self.current = Some(Part {
                 path,
-                first: log_time,
-                earliest: log_time,
-                latest: log_time,
+                first: start,
+                earliest: start,
+                latest: start,
                 frames: 0,
                 published: false,
             });
@@ -1164,9 +1216,13 @@ impl Track {
             .current
             .as_mut()
             .expect("a part is open while a writer is");
-        part.earliest = part.earliest.min(log_time);
-        part.latest = part.latest.max(log_time);
-        part.frames += 1;
+        if self.play_from_reached || log_time >= part.first {
+            // Frames before the playing start are not shown, so not counted.
+            self.play_from_reached = true;
+            part.earliest = part.earliest.min(log_time);
+            part.latest = part.latest.max(log_time);
+            part.frames += 1;
+        }
         Ok(())
     }
 
@@ -1865,7 +1921,7 @@ fn manifest_text(rows: &[Row]) -> String {
     text
 }
 
-fn write_manifest(out_dir: &Path, rows: &mut [Row]) -> Result<PathBuf> {
+pub(crate) fn write_manifest(out_dir: &Path, rows: &mut [Row]) -> Result<PathBuf> {
     rows.sort_by(|a, b| {
         (&a.camera, a.start, &a.file_name).cmp(&(&b.camera, b.start, &b.file_name))
     });

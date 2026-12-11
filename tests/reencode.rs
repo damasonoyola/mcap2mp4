@@ -866,3 +866,129 @@ fn cancelling_while_the_quality_is_checked_stops_at_once_and_leaves_nothing() {
     // No video, copy, sample or retry file is left behind.
     assert_eq!(file_names(&out), Vec::<String>::new());
 }
+
+#[test]
+fn a_clip_plays_from_the_frame_asked_for_not_the_keyframe_before_it() {
+    // Keyframes every 10 frames; the clip asked for starts between frames 4 and 5 and
+    // ends at frame 20, so it shows frames 5 to 20.
+    let frames: Vec<_> = camera_frames(30, 10, false)
+        .into_iter()
+        .enumerate()
+        .map(|(n, data)| (T0 + n as u64 * 100_000_000, data))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cam.mcap");
+    write_recording(&input, &frames);
+    let frame = |n: u64| T0 + n * 100_000_000;
+    for (name, reencode) in [("copy", None), ("reencoded", Some(settings(Codec::H264)))] {
+        let out = dir.path().join(name);
+        let options = Options {
+            out_dir: out.clone(),
+            join: true,
+            start: Some(frame(4) + 50_000_000),
+            end: Some(frame(20)),
+            split_bytes: None,
+            reencode,
+        };
+        let summary = convert::convert(
+            std::slice::from_ref(&input),
+            &options,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let row = &summary.rows[0];
+        assert_eq!(
+            (row.start, row.end),
+            (Some(frame(5)), Some(frame(20))),
+            "{name}"
+        );
+        assert_eq!(row.status, "OK", "{name}");
+        let video = out.join(&row.file_name);
+        // What a player shows: 16 pictures, the first at the start of the video.
+        let library = mcap2mp4::library::Library::open(
+            std::slice::from_ref(&video),
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let camera = &library.cameras[0];
+        let shown: Vec<_> = camera
+            .frames
+            .iter()
+            .filter(|f| f.shown >= frame(5))
+            .collect();
+        assert_eq!(shown.len(), 16, "{name}");
+        assert_eq!(shown[0].shown, frame(5), "{name}");
+        // A decoder shows the same: the frames before the start are in the copy (it is
+        // decoded from them) but are not shown.
+        assert_eq!(read(&video).decoded, 16, "{name}");
+    }
+}
+
+#[test]
+fn clips_are_saved_one_per_range_or_joined_into_one_video() {
+    // 60 frames, keyframes every 10. Two ranges: frames 5-14 and 35-44.
+    let frames: Vec<_> = camera_frames(60, 10, false)
+        .into_iter()
+        .enumerate()
+        .map(|(n, data)| (T0 + n as u64 * 100_000_000, data))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cam.mcap");
+    write_recording(&input, &frames);
+    let frame = |n: u64| T0 + n * 100_000_000;
+    let ranges = [(frame(35), frame(44)), (frame(5), frame(14))];
+    let shown = |video: &Path| read(video).decoded;
+
+    let apart = dir.path().join("apart");
+    let summary = mcap2mp4::clips::save(
+        std::slice::from_ref(&input),
+        &ranges,
+        &apart,
+        None,
+        false,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(summary.converted, 2);
+    for row in &summary.rows {
+        assert_eq!(shown(&apart.join(&row.file_name)), 10, "{}", row.file_name);
+    }
+    // One manifest lists both.
+    let manifest = std::fs::read_to_string(apart.join(convert::MANIFEST_NAME)).unwrap();
+    assert_eq!(manifest.lines().count(), 3, "{manifest}");
+
+    let joined = dir.path().join("joined");
+    let summary = mcap2mp4::clips::save(
+        &[input],
+        &ranges,
+        &joined,
+        None,
+        true,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(summary.rows.len(), 1, "{:?}", summary.rows);
+    let row = &summary.rows[0];
+    assert!(row.file_name.ends_with("_joined.mp4"), "{}", row.file_name);
+    assert!(
+        row.status.starts_with("OK (joined from 2 clips"),
+        "{}",
+        row.status
+    );
+    assert_eq!((row.start, row.end), (Some(frame(5)), Some(frame(44))));
+    // The first clip plays from frame 5; the second starts at its keyframe, frame 30.
+    let video = joined.join(&row.file_name);
+    assert_eq!(shown(&video), 10 + 15);
+    let times = read(&video).times;
+    let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(
+        gaps.iter().all(|&g| g.abs_diff(100_000_000) <= TICK_NS),
+        "no pause between the clips: {gaps:?}"
+    );
+    // Only the joined video and the manifest are left.
+    assert_eq!(file_names(&joined).len(), 2, "{:?}", file_names(&joined));
+}
