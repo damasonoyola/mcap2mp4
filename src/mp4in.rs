@@ -28,13 +28,6 @@ pub struct Mp4Info {
     pub start: Option<u64>,
 }
 
-/// When an MP4's video starts playing, without reading its frames (see `Mp4Info::start`).
-pub fn start_of(path: &Path) -> Result<Option<u64>> {
-    let input = ff::format::input(path)
-        .with_context(|| format!("cannot open {}; is it a video file?", path.display()))?;
-    Ok(crate::mp4out::start_of(&input.metadata()))
-}
-
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
 /// How the file stores its frames, from the stream header.

@@ -244,6 +244,10 @@ pub fn find_recordings(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 trait Backend {
     /// Reads the picture size from one keyframe.
     fn probe(&self, format: Format, keyframe: &[u8]) -> Result<VideoInfo>;
+    /// Whether a video can start at a frame between keyframes. Copying cannot: hiding the
+    /// frames before it takes an MP4 edit list, which some players ignore (VLC 3 shows
+    /// them), so a copied video starts at the keyframe before. Re-encoding starts anywhere.
+    fn starts_exactly(&self) -> bool;
     /// Starts a file at `path`; `start` is when its first frame was recorded.
     fn create(
         &self,
@@ -306,6 +310,9 @@ struct Finished {
     unmeasured: bool,
     /// Kept as recorded because the re-encode's quality could not be checked.
     unchecked: bool,
+    /// The video was asked to play from a frame after its first (`Sink::play_from`), but
+    /// the file kept shows every frame: it starts at the keyframe before.
+    lead_in_shown: bool,
 }
 
 /// Copies the video as recorded, or re-encodes it with each decoder and encoder using up
@@ -318,6 +325,10 @@ struct Ffmpeg {
 impl Backend for Ffmpeg {
     fn probe(&self, format: Format, keyframe: &[u8]) -> Result<VideoInfo> {
         mp4out::probe(format, keyframe)
+    }
+
+    fn starts_exactly(&self) -> bool {
+        self.reencode.is_some()
     }
 
     fn create(
@@ -372,6 +383,7 @@ fn reencoding_sink(
         reencoded,
         path: path.to_path_buf(),
         copy_file,
+        lead_in_hidden: false,
     }))
 }
 
@@ -656,13 +668,11 @@ impl Sink for Tuned {
                 .with_context(|| format!("cannot read {}", path.display()))?
                 .len())
         };
+        let lead_in_hidden = self.play_from.is_some();
         let keep_copy = |unchecked: bool| -> Result<Finished> {
-            std::fs::rename(&copy_file.0, &path)
-                .with_context(|| format!("cannot write {}", path.display()))?;
             Ok(Finished {
-                kept_copy: true,
                 unchecked,
-                ..Finished::default()
+                ..keep_recorded(&copy_file.0, &path, lead_in_hidden)?
             })
         };
         let Some(reencoded) = reencoded else {
@@ -807,6 +817,8 @@ struct SmallerOfTwo {
     path: PathBuf,
     /// Removes the copy's file if the run stops before the choice is made.
     copy_file: RemoveOnDrop,
+    /// `play_from` was called: the copy hides the frames before the start.
+    lead_in_hidden: bool,
 }
 
 struct RemoveOnDrop(PathBuf);
@@ -815,6 +827,22 @@ impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Makes the copy as recorded the video at `path`. A copy that hides the frames before its
+/// start (an edit list, kept so it can be compared with the re-encode) is written again
+/// showing them, as a copied video always does (see `Backend::starts_exactly`).
+fn keep_recorded(copy: &Path, path: &Path, lead_in_hidden: bool) -> Result<Finished> {
+    if lead_in_hidden {
+        crate::clips::join_videos(&[copy.to_path_buf()], path)?;
+    } else {
+        std::fs::rename(copy, path).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    Ok(Finished {
+        kept_copy: true,
+        lead_in_shown: lead_in_hidden,
+        ..Finished::default()
+    })
 }
 
 impl Sink for SmallerOfTwo {
@@ -826,6 +854,7 @@ impl Sink for SmallerOfTwo {
     fn play_from(&mut self, time: u64) {
         self.copy.play_from(time);
         self.reencoded.play_from(time);
+        self.lead_in_hidden = true;
     }
 
     fn frames(&self) -> u64 {
@@ -852,6 +881,7 @@ impl Sink for SmallerOfTwo {
             copy,
             path,
             copy_file,
+            lead_in_hidden,
         } = *self;
         let undecodable = reencoded.finish(frame_spacing_ns)?;
         copy.finish(frame_spacing_ns)?;
@@ -866,14 +896,8 @@ impl Sink for SmallerOfTwo {
                 ..Finished::default()
             });
         }
-        std::fs::rename(&copy_file.0, &path)
-            .with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(Finished {
-            // The copy holds every frame as recorded.
-            undecodable: 0,
-            kept_copy: true,
-            ..Finished::default()
-        })
+        // The copy holds every frame as recorded, so none is undecodable.
+        keep_recorded(&copy_file.0, &path, lead_in_hidden)
     }
 }
 
@@ -887,6 +911,10 @@ struct Part {
     earliest: u64,
     latest: u64,
     frames: u64,
+    /// When the video plays from a frame after its first: the recorded time of the
+    /// keyframe it starts with, and how many frames lead up to the start. Shown only if the
+    /// copy as recorded is kept (`Finished::lead_in_shown`).
+    lead_in: Option<(u64, u64)>,
     /// The file has its final name. Until then dropping the part removes the file, so
     /// no error or cancel can leave a hidden half-written file behind.
     published: bool,
@@ -1185,12 +1213,12 @@ impl Track {
                 self.parts.len() + 1
             );
             let path = options.out_dir.join(name);
-            // A video cut from inside a recording plays from the frame asked for; the frames
-            // from the keyframe before it are in the file but not shown.
+            // A re-encoded video cut from inside a recording plays from the frame asked for;
+            // the frames from the keyframe before it are needed to decode it, but not shown.
             let start = self
                 .play_from
                 .take()
-                .filter(|&start| start > log_time)
+                .filter(|&start| start > log_time && backend.starts_exactly())
                 .unwrap_or(log_time);
             let mut writer = backend.create(&path, parameter_sets, info, start)?;
             if start > log_time {
@@ -1205,6 +1233,7 @@ impl Track {
                 earliest: start,
                 latest: start,
                 frames: 0,
+                lead_in: (start > log_time).then_some((log_time, 0)),
                 published: false,
             });
         }
@@ -1222,6 +1251,8 @@ impl Track {
             part.earliest = part.earliest.min(log_time);
             part.latest = part.latest.max(log_time);
             part.frames += 1;
+        } else if let Some((_, frames)) = part.lead_in.as_mut() {
+            *frames += 1;
         }
         Ok(())
     }
@@ -1241,6 +1272,11 @@ impl Track {
             self.unmeasured |= finished.unmeasured;
             if let Some(mut part) = self.current.take() {
                 part.frames -= finished.undecodable;
+                if let (true, Some((first, frames))) = (finished.lead_in_shown, part.lead_in) {
+                    part.first = first;
+                    part.earliest = part.earliest.min(first);
+                    part.frames += frames;
+                }
                 self.parts.push(part);
             }
         }
@@ -1447,6 +1483,17 @@ impl<'a> Run<'a> {
             n += 1;
         }
         let mut notes = Vec::new();
+        if let Some(early) = self
+            .options
+            .start
+            .and_then(|start| start.checked_sub(track.parts[0].first))
+            .filter(|&early| early > 0)
+        {
+            notes.push(format!(
+                "starts {:.2} s before the time asked for, at the keyframe before it",
+                early as f64 / 1e9
+            ));
+        }
         match track.cut_off_sources {
             0 => {}
             1 => notes.push("a source file was cut off".to_string()),
@@ -2134,6 +2181,10 @@ mod tests {
             })
         }
 
+        fn starts_exactly(&self) -> bool {
+            false
+        }
+
         fn create(
             &self,
             path: &Path,
@@ -2336,7 +2387,12 @@ mod tests {
             times(&videos[0]),
             (4..8).map(|i| T0 + i * FRAME).collect::<Vec<_>>()
         );
-        assert_eq!(summary.rows[0].status, "OK", "nothing was left out");
+        // Nothing was left out, and the row says where the video really starts.
+        assert_eq!(summary.rows[0].start, Some(T0 + 4 * FRAME));
+        assert_eq!(
+            summary.rows[0].status,
+            "OK (starts 0.10 s before the time asked for, at the keyframe before it)"
+        );
     }
 
     #[test]

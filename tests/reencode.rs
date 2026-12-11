@@ -868,9 +868,11 @@ fn cancelling_while_the_quality_is_checked_stops_at_once_and_leaves_nothing() {
 }
 
 #[test]
-fn a_clip_plays_from_the_frame_asked_for_not_the_keyframe_before_it() {
+fn a_reencoded_clip_starts_at_the_frame_asked_for_and_a_copied_one_at_the_keyframe_before() {
     // Keyframes every 10 frames; the clip asked for starts between frames 4 and 5 and
-    // ends at frame 20, so it shows frames 5 to 20.
+    // ends at frame 20. Re-encoded, it shows frames 5 to 20. Copied, or re-encoded but kept
+    // as recorded because that was smaller, it shows frames 0 to 20: hiding frames 0 to 4
+    // would take an edit list, which VLC 3 ignores.
     let frames: Vec<_> = camera_frames(30, 10, false)
         .into_iter()
         .enumerate()
@@ -880,7 +882,27 @@ fn a_clip_plays_from_the_frame_asked_for_not_the_keyframe_before_it() {
     let input = dir.path().join("cam.mcap");
     write_recording(&input, &frames);
     let frame = |n: u64| T0 + n * 100_000_000;
-    for (name, reencode) in [("copy", None), ("reencoded", Some(settings(Codec::H264)))] {
+    let lossless = Reencode {
+        crf: 0,
+        keep_if_smaller: true,
+        ..settings(Codec::H264)
+    };
+    for (name, reencode, first, status) in [
+        (
+            "copy",
+            None,
+            0,
+            "OK (starts 0.45 s before the time asked for, at the keyframe before it)",
+        ),
+        ("reencoded", Some(settings(Codec::H264)), 5, "OK"),
+        (
+            "kept",
+            Some(lossless),
+            0,
+            "OK (starts 0.45 s before the time asked for, at the keyframe before it; \
+             kept as recorded: re-encoding would not have made it smaller)",
+        ),
+    ] {
         let out = dir.path().join(name);
         let options = Options {
             out_dir: out.clone(),
@@ -900,12 +922,13 @@ fn a_clip_plays_from_the_frame_asked_for_not_the_keyframe_before_it() {
         let row = &summary.rows[0];
         assert_eq!(
             (row.start, row.end),
-            (Some(frame(5)), Some(frame(20))),
+            (Some(frame(first)), Some(frame(20))),
             "{name}"
         );
-        assert_eq!(row.status, "OK", "{name}");
+        assert_eq!(row.status, status, "{name}");
         let video = out.join(&row.file_name);
-        // What a player shows: 16 pictures, the first at the start of the video.
+        // Every frame in the file is shown, the first at the start of the video.
+        let shown = 21 - first as usize;
         let library = mcap2mp4::library::Library::open(
             std::slice::from_ref(&video),
             &mut |_, _| {},
@@ -913,16 +936,9 @@ fn a_clip_plays_from_the_frame_asked_for_not_the_keyframe_before_it() {
         )
         .unwrap();
         let camera = &library.cameras[0];
-        let shown: Vec<_> = camera
-            .frames
-            .iter()
-            .filter(|f| f.shown >= frame(5))
-            .collect();
-        assert_eq!(shown.len(), 16, "{name}");
-        assert_eq!(shown[0].shown, frame(5), "{name}");
-        // A decoder shows the same: the frames before the start are in the copy (it is
-        // decoded from them) but are not shown.
-        assert_eq!(read(&video).decoded, 16, "{name}");
+        assert_eq!(camera.frames.len(), shown, "{name}");
+        assert_eq!(camera.frames[0].shown, frame(first), "{name}");
+        assert_eq!(read(&video).decoded, shown, "{name}");
     }
 }
 
@@ -954,7 +970,8 @@ fn clips_are_saved_one_per_range_or_joined_into_one_video() {
     .unwrap();
     assert_eq!(summary.converted, 2);
     for row in &summary.rows {
-        assert_eq!(shown(&apart.join(&row.file_name)), 10, "{}", row.file_name);
+        // Each copied clip starts at the keyframe before its range: frames 0-14, 30-44.
+        assert_eq!(shown(&apart.join(&row.file_name)), 15, "{}", row.file_name);
     }
     // One manifest lists both.
     let manifest = std::fs::read_to_string(apart.join(convert::MANIFEST_NAME)).unwrap();
@@ -979,10 +996,9 @@ fn clips_are_saved_one_per_range_or_joined_into_one_video() {
         "{}",
         row.status
     );
-    assert_eq!((row.start, row.end), (Some(frame(5)), Some(frame(44))));
-    // The first clip plays from frame 5; the second starts at its keyframe, frame 30.
+    assert_eq!((row.start, row.end), (Some(frame(0)), Some(frame(44))));
     let video = joined.join(&row.file_name);
-    assert_eq!(shown(&video), 10 + 15);
+    assert_eq!(shown(&video), 15 + 15);
     let times = read(&video).times;
     let gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(

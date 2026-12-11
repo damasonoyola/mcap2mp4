@@ -1,6 +1,7 @@
-//! Clips: parts of the recordings marked in the viewer, saved as videos. Each clip plays
-//! from the frame its range starts at (see `Mp4Writer::play_from`). A camera's clips can
-//! also be joined into one video, back to back, the time between them left out.
+//! Clips: parts of the recordings marked in the viewer, saved as videos. A re-encoded clip
+//! starts at the frame its range starts at; a copied one at the keyframe before (see
+//! `Backend::starts_exactly`). A camera's clips can also be joined into one video, back to
+//! back, the time between them left out.
 
 use crate::convert::{self, Event, Options, Row, Summary};
 use crate::mp4in;
@@ -176,12 +177,11 @@ fn format_of(keyframe: &[u8]) -> Option<(Format, Vec<u8>)> {
         .find_map(|format| format.parameter_sets(keyframe).map(|sets| (format, sets)))
 }
 
-/// Writes `videos` (one camera's clips, in time order) back to back into `out`. The first
-/// plays from its start as it did; each later one follows one frame spacing after the one
-/// before, from the keyframe it begins with (an MP4 can hide frames only at its start).
-/// Fails if the clips' picture settings differ.
+/// Writes `videos` (one camera's clips, in time order) back to back into `out`, every frame
+/// shown: each video after the first follows one frame spacing after the one before. Given
+/// one video, writes it again without the frames it hid (an edit list), shown. Fails if the
+/// videos' picture settings differ.
 pub fn join_videos(videos: &[PathBuf], out: &Path) -> Result<()> {
-    let start = mp4in::start_of(&videos[0])?;
     let mut writer: Option<(Mp4Writer, Vec<u8>, Format)> = None;
     // Added to a clip's frame times, so it follows the clip before.
     let mut offset: i128 = 0;
@@ -199,11 +199,7 @@ pub fn join_videos(videos: &[PathBuf], out: &Path) -> Result<()> {
                 match &writer {
                     None => {
                         let info = mp4out::probe(format, frame.data)?;
-                        let mut created =
-                            Mp4Writer::create(out, &sets, &info, start.unwrap_or(frame.time))?;
-                        if let Some(start) = start {
-                            created.play_from(start);
-                        }
+                        let created = Mp4Writer::create(out, &sets, &info, frame.time)?;
                         writer = Some((created, sets, format));
                     }
                     Some((_, known, known_format)) => {
