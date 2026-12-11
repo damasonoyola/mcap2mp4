@@ -37,6 +37,15 @@ impl Format {
         }
     }
 
+    /// A frame that cannot be decoded when decoding starts at the keyframe before it: an
+    /// H.265 RASL picture. H.264 has none.
+    pub fn needs_pictures_before_keyframe(self, frame: &[u8]) -> bool {
+        match self {
+            Format::H264 => false,
+            Format::H265 => h265::needs_pictures_before_keyframe(frame),
+        }
+    }
+
     /// The stream's parameter sets from this frame, in Annex-B form, if it carries them all.
     pub fn parameter_sets(self, frame: &[u8]) -> Option<Vec<u8>> {
         match self {

@@ -130,7 +130,8 @@ else
 fi
 
 # --- x265 -----------------------------------------------------------------------------
-stamp265=$prefix/.built-x265-$X265_TAG
+# Keyed by commit as well as tag, so pinning another commit rebuilds.
+stamp265=$prefix/.built-x265-$X265_TAG-$X265_COMMIT
 if [ -f "$stamp265" ] && [ -f "$prefix/lib/libx265.a" ]; then
     log "x265 $X265_TAG already built"
 else

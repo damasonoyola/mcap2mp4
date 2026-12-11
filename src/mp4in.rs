@@ -271,6 +271,9 @@ pub struct Mp4Sample {
     /// As `Mp4Frame::time`.
     pub time: u64,
     pub keyframe: bool,
+    /// Cannot be decoded when playing starts at the keyframe before it (see
+    /// `Format::needs_pictures_before_keyframe`).
+    pub leading: bool,
     /// Where the frame's stored bytes start in the file, and how many there are.
     pub offset: u64,
     pub length: u32,
@@ -321,6 +324,7 @@ pub fn index_mp4(
         on_sample(Mp4Sample {
             time: start.unwrap_or(0) + nanoseconds(time_base, ticks, &mut first_ticks),
             keyframe,
+            leading: layout.h265 && crate::h265::needs_pictures_before_keyframe(&scratch),
             offset,
             length: u32::try_from(sample.len()).context("a frame is larger than 4 GB")?,
         })?;

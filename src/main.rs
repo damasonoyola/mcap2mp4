@@ -63,11 +63,12 @@ enum Command {
         /// Re-encoding speed instead of medium: slower gives smaller files
         #[arg(long, value_name = "NAME", requires = "smaller", value_parser = reencode::EFFORTS)]
         effort: Option<String>,
-        /// Shrink the picture to at most this many lines high when re-encoding
-        #[arg(long, value_name = "N", requires = "smaller", value_parser = clap::value_parser!(u32).range(2..))]
+        /// Shrink the picture to at most this many lines high when re-encoding (with --crf:
+        /// a shrunk picture cannot be measured against the recording)
+        #[arg(long, value_name = "N", requires_all = ["smaller", "crf"], value_parser = clap::value_parser!(u32).range(2..))]
         max_height: Option<u32>,
-        /// Keep the re-encode even when it is larger, for comparing the two
-        #[arg(long, requires = "smaller", hide = true)]
+        /// Keep the re-encode even when it is larger, for comparing the two (with --crf)
+        #[arg(long, requires_all = ["smaller", "crf"], hide = true)]
         always_reencode: bool,
     },
     /// List the cameras in recordings
@@ -260,7 +261,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Ssim { reference, video } => {
-            let (ssim, pictures) = mcap2mp4::quality::compare_videos(&reference, &video)?;
+            let (ssim, pictures) = mcap2mp4::quality::compare_videos(&reference, &video, None)?;
             println!("{ssim:.6} over {pictures} pictures");
             Ok(ExitCode::SUCCESS)
         }

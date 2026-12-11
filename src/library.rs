@@ -35,6 +35,8 @@ pub struct FrameRef {
     /// pushed forward and this keeps the real moment.
     pub shown: u64,
     pub keyframe: bool,
+    /// Cannot be decoded when playing starts at the keyframe before it, as after a jump.
+    pub leading: bool,
     place: Place,
 }
 
@@ -173,6 +175,7 @@ impl Library {
                     time,
                     shown: time,
                     keyframe,
+                    leading: format.is_some_and(|f| f.needs_pictures_before_keyframe(frame.data)),
                     place: match frame.position {
                         Some(offset) => Place::File {
                             file,
@@ -244,6 +247,7 @@ impl Library {
                 time: sample.time.max(earliest),
                 shown: sample.time,
                 keyframe: sample.keyframe,
+                leading: sample.leading,
                 place: Place::Video {
                     file,
                     offset: sample.offset,

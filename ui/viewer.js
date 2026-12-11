@@ -10,6 +10,9 @@ const Viewer = (() => {
   const AHEAD_MS = 600;     // how far ahead of the clock frames are decoded
   const BATCH = 12;         // frames fetched per request
   const SPEEDS = [0.5, 1, 2, 4];
+  // Flags in a camera's frame index.
+  const KEY = 1;       // a keyframe: decoding can start here
+  const LEADING = 2;   // needs pictures from before the keyframe it follows
 
   let tiles = [];
   let startMs = 0;          // first and last moment of the recordings
@@ -151,10 +154,12 @@ const Viewer = (() => {
       if (this.problem || !this.times.length) return;
       const target = this.frameAt(ms);
       let from = Math.max(target, 0);
-      while (from > 0 && !this.keys[from]) from--;
+      while (from > 0 && !(this.keys[from] & KEY)) from--;
       // Before the camera's first keyframe there is nothing to show yet.
-      while (from < this.times.length && !this.keys[from]) from++;
+      while (from < this.times.length && !(this.keys[from] & KEY)) from++;
       this.next = from;
+      // Some H.265 frames right after a keyframe need pictures from before it.
+      this.skipLeading = true;
       this.startDecoder();
       if (!this.has(ms)) this.blank();
     }
@@ -192,8 +197,13 @@ const Viewer = (() => {
           const length = view.getUint32(at, true);
           const data = new Uint8Array(raw, at + 4, length);
           at += 4 + length;
+          const flags = this.keys[from + i];
+          if (this.skipLeading && !(flags & KEY)) {
+            if (flags & LEADING) continue;
+            this.skipLeading = false;
+          }
           this.decoder.decode(new EncodedVideoChunk({
-            type: this.keys[from + i] ? 'key' : 'delta',
+            type: flags & KEY ? 'key' : 'delta',
             timestamp: stamp(this.stamps[from + i]),
             data,
           }));

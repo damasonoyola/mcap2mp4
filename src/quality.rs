@@ -8,6 +8,7 @@
 use anyhow::{bail, Context, Result};
 use ffmpeg_next as ff;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Sums over one 4x4 block of two planes: of a, of b, of a² + b², of a·b.
 #[derive(Clone, Copy, Default)]
@@ -180,13 +181,20 @@ impl Pictures {
 
 /// Mean SSIM of two videos of the same frames, picture by picture in showing order, and
 /// how many pictures were compared. Both are decoded side by side, so only a picture of
-/// each is held at a time.
-pub fn compare_videos(reference: &Path, other: &Path) -> Result<(f64, usize)> {
+/// each is held at a time. Setting `cancel` stops it with an error.
+pub fn compare_videos(
+    reference: &Path,
+    other: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(f64, usize)> {
     let (mut a, mut b) = (Pictures::open(reference)?, Pictures::open(other)?);
     let (mut first, mut second) = (ff::frame::Video::empty(), ff::frame::Video::empty());
     let mut total = 0.0;
     let mut count = 0;
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("stopped");
+        }
         match (a.next(&mut first)?, b.next(&mut second)?) {
             (true, true) => {
                 total +=

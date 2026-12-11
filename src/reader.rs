@@ -115,6 +115,32 @@ pub fn read_video(path: &Path, on_frame: impl FnMut(Frame) -> Result<()>) -> Res
     read_video_in(&map, on_frame)
 }
 
+/// The topics of a recording's video channels. Taken from the summary at the end of the
+/// file when it has one, which is a quick look; a file without one (a recording cut off
+/// mid-write) is read through instead.
+pub fn video_topics(path: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    // SAFETY: as in read_video.
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if let Ok(Some(summary)) = mcap::Summary::read(&map) {
+        if !summary.channels.is_empty() {
+            return Ok(summary
+                .channels
+                .values()
+                .filter(|c| c.schema.as_ref().is_some_and(|s| s.name == VIDEO_SCHEMA))
+                .map(|c| c.topic.clone())
+                .collect());
+        }
+    }
+    let mut topics = std::collections::BTreeSet::new();
+    read_video_in(&map, |frame| {
+        topics.insert(frame.topic.to_string());
+        Ok(())
+    })?;
+    Ok(topics)
+}
+
 /// As [`read_video`], for a recording already in memory. Frame positions count from the
 /// start of `recording`.
 pub fn read_video_in(
@@ -513,5 +539,25 @@ mod tests {
     #[test]
     fn not_a_recording() {
         assert!(read_video_in(b"hello", |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn video_topics_come_from_the_summary_or_from_reading_a_cut_off_file() {
+        let whole = recording(None, &[&[0, 0, 1, 0x65, 1], &[0, 0, 1, 0x41, 2]]);
+        let dir = tempfile::tempdir().unwrap();
+        let complete = dir.path().join("complete.mcap");
+        std::fs::write(&complete, &whole).unwrap();
+        // Cut before the summary: the file has to be read to find its cameras.
+        let cut = dir.path().join("cut.mcap");
+        std::fs::write(&cut, &whole[..whole.len() * 2 / 3]).unwrap();
+        assert!(mcap::Summary::read(&whole).unwrap().is_some());
+        for path in [&complete, &cut] {
+            let topics = video_topics(path).unwrap();
+            assert_eq!(
+                topics.into_iter().collect::<Vec<_>>(),
+                ["front_video"],
+                "{path:?}"
+            );
+        }
     }
 }

@@ -18,6 +18,12 @@ pub fn is_keyframe(frame: &[u8]) -> bool {
     nal_units(frame).any(|u| (16..=23).contains(&nal_type(u)))
 }
 
+/// A leading picture of a CRA keyframe that refers to pictures before that keyframe (RASL,
+/// unit types 8 and 9). It cannot be decoded when decoding starts at that keyframe.
+pub fn needs_pictures_before_keyframe(frame: &[u8]) -> bool {
+    nal_units(frame).any(|u| matches!(nal_type(u), 8 | 9))
+}
+
 /// The stream's parameter sets (VPS, SPS and PPS) from this frame, in Annex-B form, if it
 /// carries all three.
 pub fn parameter_sets(frame: &[u8]) -> Option<Vec<u8>> {
@@ -95,6 +101,15 @@ mod tests {
         // Type 19 (IDR) and type 1 (an ordinary picture); the type is in bits 1 to 6.
         assert!(is_keyframe(&frame_with(&SPS, 19 << 1)));
         assert!(!is_keyframe(&[0, 0, 1, 1 << 1, 1, 9]));
+    }
+
+    #[test]
+    fn rasl_pictures_need_what_came_before_the_keyframe() {
+        assert!(needs_pictures_before_keyframe(&[0, 0, 1, 8 << 1, 1, 9]));
+        assert!(needs_pictures_before_keyframe(&[0, 0, 1, 9 << 1, 1, 9]));
+        // RADL (type 6) and ordinary pictures (type 1) decode from the keyframe on.
+        assert!(!needs_pictures_before_keyframe(&[0, 0, 1, 6 << 1, 1, 9]));
+        assert!(!needs_pictures_before_keyframe(&[0, 0, 1, 1 << 1, 1, 9]));
     }
 
     #[test]

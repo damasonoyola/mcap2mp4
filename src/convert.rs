@@ -263,8 +263,31 @@ trait Sink {
     fn would_pass(&self, limit: u64, keyframe: &[u8]) -> bool {
         self.frames() > 0 && self.bytes() + keyframe.len() as u64 > limit
     }
-    /// Completes the file; `frame_spacing_ns` is how long the last frame is shown.
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished>;
+    /// Completes the file; `frame_spacing_ns` is how long the last frame is shown. `label`
+    /// names the camera in what `ctx` is told.
+    fn finish(
+        self: Box<Self>,
+        frame_spacing_ns: u64,
+        ctx: &mut Ctx,
+        label: &str,
+    ) -> Result<Finished>;
+}
+
+/// What finishing a video may need from the run: whether to stop, and where to say what it
+/// is doing (checking quality can take as long as encoding).
+pub(crate) struct Ctx<'c> {
+    cancel: &'c AtomicBool,
+    say: &'c mut dyn FnMut(&str),
+}
+
+impl Ctx<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn say(&mut self, line: &str) {
+        (self.say)(line)
+    }
 }
 
 /// What became of a finished file.
@@ -278,6 +301,8 @@ struct Finished {
     chosen_crf: Option<u8>,
     /// Measuring was asked for but could not be done, so the fallback CRF was used.
     unmeasured: bool,
+    /// Kept as recorded because the re-encode's quality could not be checked.
+    unchecked: bool,
 }
 
 /// Copies the video as recorded, or re-encodes it with each decoder and encoder using up
@@ -377,15 +402,14 @@ enum Choice {
     Unmeasured,
 }
 
-/// The writers a measured video goes to once its first CRF is chosen: the re-encode, the
-/// copy as recorded (kept if it wins, and what the re-encode is checked against), and the
-/// frames themselves, so a retry can encode them again with their exact times.
+/// The writers a measured video goes to once its first CRF is chosen: the re-encode, and
+/// the copy as recorded. The copy is kept if it wins, is what the re-encode is checked
+/// against, and is where a retry reads the frames again.
 struct Writing {
     choice: Choice,
     reencoded: Option<Reencoder>,
     copy: Mp4Writer,
     copy_file: RemoveOnDrop,
-    frames: Option<(std::io::BufWriter<std::fs::File>, RemoveOnDrop)>,
 }
 
 /// Holds a video's first frames, finds the highest CRF that keeps them at the target
@@ -445,25 +469,16 @@ impl Tuned {
         } = &self.file;
         let copy_file = self.side_file("copy");
         let copy = Mp4Writer::create(&copy_file.0, parameter_sets, info, *start)?;
-        let (reencoded, frames) = match choice {
-            Choice::Copy => (None, None),
-            Choice::Crf(crf) => {
-                let spool = RemoveOnDrop(path.with_extension("frames"));
-                let file = std::fs::File::create(&spool.0)
-                    .with_context(|| format!("cannot create {}", spool.0.display()))?;
-                (
-                    Some(self.reencoder(path, crf)?),
-                    Some((std::io::BufWriter::new(file), spool)),
-                )
-            }
-            Choice::Unmeasured => (Some(self.reencoder(path, self.settings.crf)?), None),
+        let reencoded = match choice {
+            Choice::Copy => None,
+            Choice::Crf(crf) => Some(self.reencoder(path, crf)?),
+            Choice::Unmeasured => Some(self.reencoder(path, self.settings.crf)?),
         };
         let mut writing = Writing {
             choice,
             reencoded,
             copy,
             copy_file,
-            frames,
         };
         for (time, frame, keyframe) in std::mem::take(&mut self.sample) {
             writing.write(time, &frame, keyframe)?;
@@ -502,7 +517,7 @@ impl Tuned {
                 writer.write(*time, frame, *keyframe)?;
             }
             writer.finish(frame_spacing_ns)?;
-            let (ssim, _) = crate::quality::compare_videos(&recorded.0, &encoded.0)?;
+            let (ssim, _) = crate::quality::compare_videos(&recorded.0, &encoded.0, None)?;
             let result = (ssim >= target, std::fs::metadata(&encoded.0)?.len());
             tried.insert(crf, result);
             Ok(result)
@@ -523,49 +538,30 @@ impl Tuned {
         Ok((bytes < recorded_bytes).then_some(low))
     }
 
-    /// Encodes the saved frames again at `crf` into `path`.
+    /// Encodes the video again at `crf` into `path`, from the copy as recorded. The copy
+    /// holds every frame with the time it was written at, so the times come out the same.
     fn encode_again(
         &self,
-        frames: &Path,
+        copy: &Path,
         path: &Path,
         crf: u8,
         frame_spacing_ns: u64,
+        ctx: &Ctx,
     ) -> Result<u64> {
-        use std::io::Read;
-        let mut reader = std::io::BufReader::new(
-            std::fs::File::open(frames)
-                .with_context(|| format!("cannot read {}", frames.display()))?,
-        );
         let mut writer = self.reencoder(path, crf)?;
-        let mut head = [0u8; 13];
-        let mut data = Vec::new();
-        loop {
-            match reader.read_exact(&mut head) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
+        crate::mp4in::read_mp4(copy, |frame| {
+            if ctx.cancelled() {
+                return Err(Cancelled.into());
             }
-            let time = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
-            let keyframe = head[8] != 0;
-            let length = u32::from_le_bytes(head[9..].try_into().expect("4 bytes")) as usize;
-            data.resize(length, 0);
-            reader.read_exact(&mut data)?;
-            writer.write(time, &data, keyframe)?;
-        }
+            writer.write(frame.time, frame.data, frame.keyframe)
+        })?;
         writer.finish(frame_spacing_ns)
     }
 }
 
 impl Writing {
     fn write(&mut self, time: u64, frame: &[u8], keyframe: bool) -> Result<()> {
-        use std::io::Write;
         self.copy.write(time, frame, keyframe)?;
-        if let Some((file, _)) = self.frames.as_mut() {
-            file.write_all(&time.to_le_bytes())?;
-            file.write_all(&[u8::from(keyframe)])?;
-            file.write_all(&(frame.len() as u32).to_le_bytes())?;
-            file.write_all(frame)?;
-        }
         if let Some(reencoded) = self.reencoded.as_mut() {
             reencoded.write(time, frame, keyframe)?;
         }
@@ -620,8 +616,12 @@ impl Sink for Tuned {
         }
     }
 
-    fn finish(mut self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
-        use std::io::Write;
+    fn finish(
+        mut self: Box<Self>,
+        frame_spacing_ns: u64,
+        ctx: &mut Ctx,
+        label: &str,
+    ) -> Result<Finished> {
         if self.writing.is_none() {
             // A video shorter than the sample is measured on all of it.
             self.start_writing(frame_spacing_ns)?;
@@ -631,7 +631,6 @@ impl Sink for Tuned {
             reencoded,
             copy,
             copy_file,
-            frames,
         } = self.writing.take().expect("started above");
         copy.finish(frame_spacing_ns)?;
         let path = self.file.path.clone();
@@ -640,23 +639,24 @@ impl Sink for Tuned {
                 .with_context(|| format!("cannot read {}", path.display()))?
                 .len())
         };
-        let keep_copy = || -> Result<Finished> {
+        let keep_copy = |unchecked: bool| -> Result<Finished> {
             std::fs::rename(&copy_file.0, &path)
                 .with_context(|| format!("cannot write {}", path.display()))?;
             Ok(Finished {
                 kept_copy: true,
+                unchecked,
                 ..Finished::default()
             })
         };
         let Some(reencoded) = reencoded else {
-            return keep_copy();
+            return keep_copy(false);
         };
         let mut undecodable = reencoded.finish(frame_spacing_ns)?;
         let copy_bytes = size(&copy_file.0)?;
         let Choice::Crf(mut crf) = choice else {
             // Unmeasured: the fallback CRF, still never larger than the recording.
             if size(&path)? >= copy_bytes {
-                return keep_copy();
+                return keep_copy(false);
             }
             return Ok(Finished {
                 undecodable,
@@ -665,16 +665,21 @@ impl Sink for Tuned {
             });
         };
         let target = self.settings.target.expect("only made with a target");
-        let (mut frames_file, spool) = frames.expect("kept when a CRF was chosen");
-        frames_file.flush()?;
-        drop(frames_file);
-        // The sample can be easier than the rest: check the whole video, and go lower
-        // until it holds the quality, staying smaller than the recording.
+        // The sample can be easier than the rest: check the whole video, and go lower until
+        // it holds the quality, staying smaller than the recording. If the check itself
+        // fails, this camera keeps its copy; the run and the other cameras carry on.
         for retry in 0..=MAX_RETRIES {
             if size(&path)? >= copy_bytes {
-                return keep_copy();
+                return keep_copy(false);
             }
-            let (ssim, _) = crate::quality::compare_videos(&copy_file.0, &path)?;
+            ctx.say(&format!(
+                "    {label}: checking the quality of the whole video"
+            ));
+            let ssim = match crate::quality::compare_videos(&copy_file.0, &path, Some(ctx.cancel)) {
+                Ok((ssim, _)) => ssim,
+                Err(_) if ctx.cancelled() => return Err(Cancelled.into()),
+                Err(_) => return keep_copy(true),
+            };
             if ssim >= target {
                 return Ok(Finished {
                     undecodable,
@@ -682,17 +687,24 @@ impl Sink for Tuned {
                     ..Finished::default()
                 });
             }
-            let steps = ((target - ssim) / SSIM_PER_CRF).ceil().clamp(1.0, 8.0) as u8;
             if retry == MAX_RETRIES || crf <= *CRF_RANGE.start() {
                 break;
             }
+            let steps = ((target - ssim) / SSIM_PER_CRF).ceil().clamp(1.0, 8.0) as u8;
             crf = crf.saturating_sub(steps).max(*CRF_RANGE.start());
+            ctx.say(&format!(
+                "    {label}: SSIM {ssim:.3} is short of {target}; encoding again at CRF {crf}"
+            ));
             let again = self.side_file("retry");
-            undecodable = self.encode_again(&spool.0, &again.0, crf, frame_spacing_ns)?;
+            match self.encode_again(&copy_file.0, &again.0, crf, frame_spacing_ns, ctx) {
+                Ok(n) => undecodable = n,
+                Err(e) if e.is::<Cancelled>() => return Err(e),
+                Err(_) => return keep_copy(true),
+            }
             std::fs::rename(&again.0, &path)
                 .with_context(|| format!("cannot write {}", path.display()))?;
         }
-        keep_copy()
+        keep_copy(false)
     }
 }
 
@@ -720,7 +732,12 @@ impl Sink for Mp4Writer {
         Mp4Writer::bytes(self)
     }
 
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+    fn finish(
+        self: Box<Self>,
+        frame_spacing_ns: u64,
+        _ctx: &mut Ctx,
+        _label: &str,
+    ) -> Result<Finished> {
         Mp4Writer::finish(*self, frame_spacing_ns)?;
         Ok(Finished::default())
     }
@@ -743,7 +760,12 @@ impl Sink for Reencoder {
         Reencoder::would_pass(self, limit)
     }
 
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+    fn finish(
+        self: Box<Self>,
+        frame_spacing_ns: u64,
+        _ctx: &mut Ctx,
+        _label: &str,
+    ) -> Result<Finished> {
         Ok(Finished {
             undecodable: Reencoder::finish(*self, frame_spacing_ns)?,
             ..Finished::default()
@@ -789,7 +811,12 @@ impl Sink for SmallerOfTwo {
         Sink::would_pass(&self.copy, limit, keyframe) || self.reencoded.would_pass(limit)
     }
 
-    fn finish(self: Box<Self>, frame_spacing_ns: u64) -> Result<Finished> {
+    fn finish(
+        self: Box<Self>,
+        frame_spacing_ns: u64,
+        _ctx: &mut Ctx,
+        _label: &str,
+    ) -> Result<Finished> {
         let SmallerOfTwo {
             reencoded,
             copy,
@@ -852,6 +879,9 @@ struct Track {
     id: usize,
     /// The camera's video format, from its first frame.
     format: Option<Format>,
+    /// The part being written started (or resumed) at the last keyframe, so frames that
+    /// refer to pictures before it are left out.
+    fresh_start: bool,
     setup: Option<(Vec<u8>, VideoInfo)>,
     current: Option<Part>,
     parts: Vec<Part>,
@@ -869,6 +899,8 @@ struct Track {
     undecodable: u64,
     /// Parts kept as recorded because re-encoding did not make them smaller.
     kept_copies: u32,
+    /// Parts kept as recorded because the re-encode could not be checked.
+    unchecked: u32,
     /// The CRFs measuring chose for the parts that were re-encoded.
     chosen_crfs: Vec<u8>,
     /// A part's quality could not be measured, so the fallback CRF was used.
@@ -891,6 +923,7 @@ impl Track {
             label,
             id,
             format: None,
+            fresh_start: false,
             setup: None,
             current: None,
             parts: Vec::new(),
@@ -903,6 +936,7 @@ impl Track {
             skipped: 0,
             undecodable: 0,
             kept_copies: 0,
+            unchecked: 0,
             chosen_crfs: Vec::new(),
             unmeasured: false,
             cut_off_sources: 0,
@@ -943,7 +977,13 @@ impl Track {
         self.format.expect("feed sets the format before using it")
     }
 
-    fn feed(&mut self, backend: &dyn Backend, options: &Options, frame: &Frame) -> Result<()> {
+    fn feed(
+        &mut self,
+        backend: &dyn Backend,
+        options: &Options,
+        frame: &Frame,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
         self.touched = true;
         if self.problem.is_some() {
             return Ok(());
@@ -984,13 +1024,13 @@ impl Track {
         let run_up = std::mem::take(&mut self.run_up);
         if !format.is_keyframe(frame.data) {
             for (log_time, data) in run_up {
-                self.write(backend, options, log_time, &data)?;
+                self.write(backend, options, log_time, &data, ctx)?;
                 if self.problem.is_some() {
                     return Ok(());
                 }
             }
         }
-        self.write(backend, options, frame.log_time, frame.data)
+        self.write(backend, options, frame.log_time, frame.data, ctx)
     }
 
     /// Remembers the frames since the last keyframe while the start of the range has not
@@ -1014,6 +1054,7 @@ impl Track {
         options: &Options,
         log_time: u64,
         data: &[u8],
+        ctx: &mut Ctx,
     ) -> Result<()> {
         self.in_range += 1;
         if let Some(last) = self.last {
@@ -1063,7 +1104,7 @@ impl Track {
                     };
                     // The camera restarted with other settings (another picture size, for
                     // one): what follows needs a header of its own, so a new video starts.
-                    self.close_part()?;
+                    self.close_part(ctx)?;
                     self.setup = Some((parameter_sets, info));
                 }
             }
@@ -1075,11 +1116,21 @@ impl Track {
                 return Ok(());
             }
             self.needs_keyframe = false;
+            self.fresh_start = true;
+        }
+        // Right after a video starts (or resumes) at a keyframe, H.265 pictures that refer to
+        // pictures before that keyframe cannot be decoded, so they are left out.
+        if self.fresh_start && !keyframe {
+            if format.needs_pictures_before_keyframe(data) {
+                self.skipped += 1;
+                return Ok(());
+            }
+            self.fresh_start = false;
         }
 
         if let (true, Some(limit), Some(writer)) = (keyframe, options.split_bytes, &self.writer) {
             if writer.would_pass(limit, data) {
-                self.close_part()?;
+                self.close_part(ctx)?;
             }
         }
         if self.writer.is_none() {
@@ -1095,6 +1146,7 @@ impl Track {
             );
             let path = options.out_dir.join(name);
             self.writer = Some(backend.create(&path, parameter_sets, info, log_time)?);
+            self.fresh_start = true;
             self.current = Some(Part {
                 path,
                 first: log_time,
@@ -1118,11 +1170,15 @@ impl Track {
         Ok(())
     }
 
-    fn close_part(&mut self) -> Result<()> {
+    fn close_part(&mut self, ctx: &mut Ctx) -> Result<()> {
         if let Some(writer) = self.writer.take() {
-            let finished = writer.finish(self.step)?;
+            let finished = writer.finish(self.step, ctx, &self.label)?;
             self.undecodable += finished.undecodable;
-            self.kept_copies += u32::from(finished.kept_copy);
+            if finished.unchecked {
+                self.unchecked += 1;
+            } else if finished.kept_copy {
+                self.kept_copies += 1;
+            }
             if let Some(crf) = finished.chosen_crf {
                 self.chosen_crfs.push(crf);
             }
@@ -1138,6 +1194,9 @@ impl Track {
 
 /// A video's status note when re-encoding would not have made it smaller.
 const KEPT_AS_RECORDED: &str = "kept as recorded: re-encoding would not have made it smaller";
+
+/// A video's status note when the re-encode's quality could not be checked.
+const KEPT_UNCHECKED: &str = "kept as recorded: the re-encode's quality could not be checked";
 
 const TIMES_OUT_OF_RANGE: &str =
     "the recorded times are too large for a video (the recording's clock is wrong)";
@@ -1164,6 +1223,7 @@ struct Run<'a> {
     /// Held while a video's name is chosen and the video moved to it, so cameras finished
     /// at the same moment on other threads never pick the same name.
     naming: &'a Mutex<()>,
+    cancel: &'a AtomicBool,
     rows: Vec<Row>,
     outputs: Vec<PathBuf>,
     converted: usize,
@@ -1181,11 +1241,17 @@ struct Outcome {
 }
 
 impl<'a> Run<'a> {
-    fn new(options: &'a Options, report: &'a mut dyn FnMut(Event), naming: &'a Mutex<()>) -> Self {
+    fn new(
+        options: &'a Options,
+        report: &'a mut dyn FnMut(Event),
+        naming: &'a Mutex<()>,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Run {
             options,
             report,
             naming,
+            cancel,
             rows: Vec::new(),
             outputs: Vec::new(),
             converted: 0,
@@ -1274,7 +1340,12 @@ impl<'a> Run<'a> {
     /// otherwise the name is the camera plus the time of its first frame. A name that is
     /// already taken in the output folder, by an earlier run or this one, is never reused.
     fn finalize(&mut self, mut track: Track, base: Option<String>) -> Result<()> {
-        track.close_part()?;
+        let report = &mut self.report;
+        let mut say = |line: &str| report(Event::Log(line));
+        track.close_part(&mut Ctx {
+            cancel: self.cancel,
+            say: &mut say,
+        })?;
         let problem = track.problem.take();
         if track.parts.is_empty() {
             if let Some(problem) = problem {
@@ -1344,10 +1415,15 @@ impl<'a> Run<'a> {
                 self.options.reencode.map_or(0, |r| r.crf)
             ));
         }
-        match (track.kept_copies, count) {
-            (0, _) => {}
-            (1, 1) => notes.push(KEPT_AS_RECORDED.to_string()),
-            (n, _) => notes.push(format!("{n} of {count} parts {KEPT_AS_RECORDED}")),
+        for (kept, why) in [
+            (track.kept_copies, KEPT_AS_RECORDED),
+            (track.unchecked, KEPT_UNCHECKED),
+        ] {
+            match (kept, count) {
+                (0, _) => {}
+                (1, 1) => notes.push(why.to_string()),
+                (n, _) => notes.push(format!("{n} of {count} parts {why}")),
+            }
         }
         let status = if notes.is_empty() {
             "OK".to_string()
@@ -1442,7 +1518,7 @@ fn convert_with(
     std::fs::create_dir_all(&options.out_dir)
         .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
     let naming = Mutex::new(());
-    let mut run = Run::new(options, report, &naming);
+    let mut run = Run::new(options, report, &naming, cancel);
     run.say(&format!(
         "Converting {} recording(s) into {}",
         files.len(),
@@ -1480,10 +1556,14 @@ fn convert_side_by_side(
     } = require_recordings(scan_recordings(inputs)?)?;
     std::fs::create_dir_all(&options.out_dir)
         .with_context(|| format!("cannot create {}", options.out_dir.display()))?;
+    report(Event::Log(&format!(
+        "Looking for the cameras in {} recording(s)",
+        files.len()
+    )));
     let groups = camera_groups(&files);
     let plan = crate::machine::plan_here(groups.len());
     let naming = Mutex::new(());
-    let mut run = Run::new(options, report, &naming);
+    let mut run = Run::new(options, report, &naming, cancel);
     run.say(&format!(
         "Converting {} recording(s) into {}, {} at a time",
         files.len(),
@@ -1503,7 +1583,8 @@ fn convert_side_by_side(
     enum Said {
         Log(String),
         FileDone,
-        Finished(Box<Result<Outcome>>),
+        /// A group is done: what it wrote, and whether it stopped on an error.
+        Finished(Box<(Outcome, Result<()>)>),
     }
     let queue = Mutex::new(groups.into_iter());
     let total = files.len();
@@ -1523,12 +1604,12 @@ fn convert_side_by_side(
                     };
                     let _ = tell.send(said);
                 };
-                let mut part = Run::new(options, &mut say, naming);
+                let mut part = Run::new(options, &mut say, naming, cancel);
                 let mut progress = |_| Event::Progress { done: 0, total: 0 };
-                let result = convert_files(backend, &group, &mut part, cancel, &mut progress)
-                    .map(|()| part.outcome());
+                let result = convert_files(backend, &group, &mut part, cancel, &mut progress);
                 let failed = result.is_err();
-                let _ = tell.send(Said::Finished(Box::new(result)));
+                // Videos the group finished before an error stay, and are reported.
+                let _ = tell.send(Said::Finished(Box::new((part.outcome(), result))));
                 if failed {
                     // The rest of the run stops: one camera failing to write is the
                     // whole run's problem, as when converting one camera at a time.
@@ -1547,7 +1628,7 @@ fn convert_side_by_side(
                     done += 1;
                     (run.report)(Event::Progress { done, total });
                 }
-                Said::Finished(result) => results.push(*result),
+                Said::Finished(done) => results.push(*done),
             }
         }
         results
@@ -1555,9 +1636,10 @@ fn convert_side_by_side(
 
     // The first real failure is the one to report; cancelling after it is only its echo.
     let mut first_error = None;
-    for result in results {
+    for (outcome, result) in results {
+        run.absorb(outcome);
         match result {
-            Ok(outcome) => run.absorb(outcome),
+            Ok(()) => {}
             Err(e) => {
                 let echo = e.is::<Cancelled>() && first_error.is_some();
                 if !echo
@@ -1593,11 +1675,7 @@ fn camera_groups(files: &[PathBuf]) -> Vec<Vec<PathBuf>> {
     }
     for (index, path) in files.iter().enumerate() {
         let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
-        let mut topics = HashSet::new();
-        let _ = reader::read_video(path, |frame| {
-            topics.insert(frame.topic.to_string());
-            Ok(())
-        });
+        let topics = reader::video_topics(path).unwrap_or_default();
         for topic in topics {
             match owner.entry((folder.clone(), topic)) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -1661,11 +1739,26 @@ fn convert_files(
                     if options.join {
                         run.finalize(finished, None)?;
                     } else {
-                        finished.close_part()?;
+                        let report = &mut run.report;
+                        let mut say = |line: &str| report(Event::Log(line));
+                        finished.close_part(&mut Ctx {
+                            cancel,
+                            say: &mut say,
+                        })?;
                         closed_in_file.push(finished);
                     }
                 }
-                track.feed(backend, options, &frame)
+                let report = &mut run.report;
+                let mut say = |line: &str| report(Event::Log(line));
+                track.feed(
+                    backend,
+                    options,
+                    &frame,
+                    &mut Ctx {
+                        cancel,
+                        say: &mut say,
+                    },
+                )
             };
             let fed = step().inspect_err(|e| write_error = Some(format!("{e:#}")));
             frames_read += 1;
@@ -2032,7 +2125,12 @@ mod tests {
             self.bytes
         }
 
-        fn finish(self: Box<Self>, _frame_spacing_ns: u64) -> Result<Finished> {
+        fn finish(
+            self: Box<Self>,
+            _frame_spacing_ns: u64,
+            _ctx: &mut Ctx,
+            _label: &str,
+        ) -> Result<Finished> {
             if self.fail_finish {
                 bail!("the disk is full");
             }

@@ -703,7 +703,7 @@ fn measuring_picks_a_crf_that_keeps_the_quality_for_the_whole_video() {
     let video = dir.path().join("measured").join(&row.file_name);
     let got = read(&video);
     assert_eq!((got.codec, got.decoded), (ff::codec::Id::HEVC, 150));
-    let (ssim, pictures) = mcap2mp4::quality::compare_videos(&copy_path, &video).unwrap();
+    let (ssim, pictures) = mcap2mp4::quality::compare_videos(&copy_path, &video, None).unwrap();
     assert_eq!(pictures, 150);
     assert!(ssim >= reencode::SAME_QUALITY_SSIM - 0.005, "SSIM {ssim}");
     assert!(
@@ -743,7 +743,7 @@ fn a_video_harder_than_its_sample_is_checked_whole_and_kept_at_the_quality() {
         assert_eq!(std::fs::read(&video).unwrap(), copy);
     } else {
         assert!(row.status.contains("re-encoded at CRF"), "{}", row.status);
-        let (ssim, pictures) = mcap2mp4::quality::compare_videos(&copy_path, &video).unwrap();
+        let (ssim, pictures) = mcap2mp4::quality::compare_videos(&copy_path, &video, None).unwrap();
         assert_eq!(pictures, 180);
         assert!(
             ssim >= reencode::SAME_QUALITY_SSIM,
@@ -822,4 +822,47 @@ fn a_format_that_cannot_be_copied_is_reported() {
         summary.rows[0].status,
         "FAILED - vp9 video is not supported, only H.264 and H.265"
     );
+}
+
+#[test]
+fn cancelling_while_the_quality_is_checked_stops_at_once_and_leaves_nothing() {
+    let frames: Vec<_> = camera_frames(150, 10, false)
+        .into_iter()
+        .enumerate()
+        .map(|(n, data)| (T0 + n as u64 * 100_000_000, data))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("cam.mcap");
+    write_recording(&input, &frames);
+    let out = dir.path().join("out");
+    let options = Options {
+        out_dir: out.clone(),
+        join: true,
+        start: None,
+        end: None,
+        split_bytes: None,
+        reencode: Some(Reencode {
+            effort: "ultrafast",
+            ..reencode::same_quality(Codec::H265)
+        }),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut checking = false;
+    let result = convert::convert(
+        &[input],
+        &options,
+        &mut |event| {
+            if let convert::Event::Log(line) = event {
+                if line.contains("checking the quality") {
+                    checking = true;
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        },
+        &cancel,
+    );
+    assert!(checking, "the check was announced");
+    assert!(result.unwrap_err().is::<convert::Cancelled>());
+    // No video, copy, sample or retry file is left behind.
+    assert_eq!(file_names(&out), Vec::<String>::new());
 }

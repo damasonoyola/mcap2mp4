@@ -274,7 +274,8 @@ fn keyframe(session: State<Session>, camera: usize) -> Response {
 
 /// Where each of a camera's frames sits, when it is shown, and which are keyframes: per
 /// frame, two f64s of milliseconds since 1970 UTC (see `FrameRef::time` and `shown`) and a
-/// byte that is 1 for a keyframe.
+/// byte of flags: 1 for a keyframe, 2 for a frame to skip right after a jump
+/// (`FrameRef::leading`).
 #[tauri::command]
 fn camera_index(session: State<Session>, camera: usize) -> Response {
     let mut out = Vec::new();
@@ -282,7 +283,7 @@ fn camera_index(session: State<Session>, camera: usize) -> Response {
         for frame in library.cameras.get(camera).map_or(&[][..], |c| &c.frames) {
             out.extend_from_slice(&(frame.time as f64 / 1e6).to_le_bytes());
             out.extend_from_slice(&(frame.shown as f64 / 1e6).to_le_bytes());
-            out.push(u8::from(frame.keyframe));
+            out.push(u8::from(frame.keyframe) | (u8::from(frame.leading) << 1));
         }
     }
     Response::new(out)
