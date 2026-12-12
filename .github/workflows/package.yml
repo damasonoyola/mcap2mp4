@@ -2,6 +2,12 @@ name: Package
 
 # Builds the files handed to users: a .dmg (macOS), an installer (Windows) and an
 # AppImage (Linux). Runs by hand and on version tags only, not on every push.
+#
+# A version tag also makes a release: `git tag v0.1.0 && git push publish v0.1.0` (the tag
+# must be the version in Cargo.toml) builds the three files and puts them, with their
+# SHA-256 checksums, in a DRAFT release on GitHub. Nothing is published until the draft is
+# looked over and published by hand. Tag a commit that CI has passed: this workflow builds
+# and packages, it does not run the tests again.
 on:
   workflow_dispatch:
   push:
@@ -11,6 +17,21 @@ permissions:
   contents: read
 
 jobs:
+  # A release is named by its tag, and the installers by the version in Cargo.toml: the two
+  # must agree before an hour of building starts.
+  version:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+
   package:
     strategy:
       fail-fast: false
@@ -107,3 +128,44 @@ jobs:
           name: mcap2mp4-${{ runner.os }}
           path: ${{ matrix.files }}
           if-no-files-found: error
+
+  # On a version tag: a draft release holding the three files and their checksums.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to create the release
+      actions: read     # to fetch this run's files
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: This run's files
+        run: |
+          gh run download "$GITHUB_RUN_ID" --dir files
+          mkdir release
+          find files -type f -exec mv {} release/ \;
+          ls -l release
+
+      - name: Checksums
+        working-directory: release
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Draft release
+        run: |
+          {
+            echo "Installers for macOS (.dmg, Apple Silicon), Windows (.exe, 64-bit) and Linux (.AppImage, x86-64)."
+            echo
+            echo "The files are not signed: macOS and Windows warn on first run (macOS: right-click, Open; Windows: More info, Run anyway)."
+            echo
+            echo "Check a download against SHA256SUMS.txt before running it."
+            echo
+            echo "mcap2mp4 includes FFmpeg with the x264 and x265 encoders and is distributed under the GPL. Its source for this version is attached below by GitHub (Source code)."
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --draft --verify-tag \
+            --title "mcap2mp4 ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md
