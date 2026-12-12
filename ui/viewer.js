@@ -33,18 +33,25 @@ const Viewer = (() => {
   // Frame times are sent to the decoder as whole microseconds from the start.
   const stamp = ms => Math.round((ms - startMs) * 1000);
 
-  // How to start a decoder for a stream. A choice this computer cannot honour falls back
-  // to automatic, so the camera still plays; `fellBack` says that happened.
+  // How to start a decoder for a stream under the choice in Settings, or null when the web
+  // view refuses that choice. A refused choice is never swapped for another: the camera
+  // does not play until the choice is changed.
   async function decoderConfig(codec) {
-    const plain = { codec, optimizeForLatency: true };
-    const wanted = { ...plain, hardwareAcceleration: ACCELERATION[decoding] };
+    const wanted = { codec, optimizeForLatency: true, hardwareAcceleration: ACCELERATION[decoding] };
     try {
-      if ((await VideoDecoder.isConfigSupported(wanted)).supported) return { config: wanted, fellBack: false };
+      if ((await VideoDecoder.isConfigSupported(wanted)).supported) return { config: wanted };
     } catch {
-      // Falls through to the plain settings.
+      // Treated as refused.
     }
-    return { config: plain, fellBack: decoding !== 'automatic' };
+    return { config: null };
   }
+
+  // A decoder given this many frames since it started without putting out one picture is
+  // taken as refusing the choice. WebKit's software decoder on macOS does this: it accepts
+  // the choice, then holds every picture until a flush, which playback never does.
+  const STALL_FRAMES = 48;
+
+  const refusedText = () => `This computer cannot play this camera with ${decoding} decoding. Choose another way in Settings.`;
 
   class Tile {
     constructor(index, info, host) {
@@ -59,6 +66,7 @@ const Viewer = (() => {
       this.generation = 0;      // bumped on every jump, so late results are dropped
       this.fetching = false;
       this.problem = null;
+      this.refused = false;     // the web view refused the decoding chosen in Settings
       this.shown = 0;           // pictures put on screen, for checking playback
 
       this.box = document.createElement('div');
@@ -107,7 +115,12 @@ const Viewer = (() => {
     // Works out how this camera's decoder is started under the current choice.
     async chooseDecoder() {
       if (this.problem) return;
-      ({ config: this.config, fellBack: this.fellBack } = await decoderConfig(this.info.codec));
+      ({ config: this.config } = await decoderConfig(this.info.codec));
+      this.refused = this.config === null;
+      if (this.refused) {
+        if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+        this.blank();
+      }
     }
 
     fail(text) {
@@ -123,9 +136,12 @@ const Viewer = (() => {
     startDecoder() {
       if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
       const generation = this.generation;
+      this.fedSinceStart = 0;
+      this.outputSinceStart = 0;
       this.decoder = new VideoDecoder({
         output: picture => {
           if (generation !== this.generation) return picture.close();
+          this.outputSinceStart++;
           this.queue.push(picture);
         },
         error: problem => {
@@ -151,7 +167,7 @@ const Viewer = (() => {
       for (const picture of this.queue) picture.close();
       this.queue = [];
       this.fetching = false;
-      if (this.problem || !this.times.length) return;
+      if (this.problem || this.refused || !this.times.length) return;
       const target = this.frameAt(ms);
       let from = Math.max(target, 0);
       while (from > 0 && !(this.keys[from] & KEY)) from--;
@@ -175,12 +191,12 @@ const Viewer = (() => {
       if (this.current) this.current.close();
       this.current = null;
       if (this.canvas.width) this.canvas.getContext('2d').clearRect(0, 0, this.canvas.width, this.canvas.height);
-      this.note.textContent = 'No video at this moment';
+      this.note.textContent = this.refused ? refusedText() : 'No video at this moment';
       this.save.disabled = true;
     }
 
     async pump() {
-      if (this.fetching || this.problem || !this.visible || !this.decoder || this.decoder.state !== 'configured') return;
+      if (this.fetching || this.problem || this.refused || !this.visible || !this.decoder || this.decoder.state !== 'configured') return;
       if (this.next >= this.times.length) return;
       if (this.times[this.next] - nowMs > AHEAD_MS * Math.max(1, speed)) return;
       if (this.decoder.decodeQueueSize > 6 || this.queue.length > 24) return;
@@ -207,6 +223,14 @@ const Viewer = (() => {
             timestamp: stamp(this.stamps[from + i]),
             data,
           }));
+          this.fedSinceStart++;
+        }
+        if (this.fedSinceStart >= STALL_FRAMES && this.outputSinceStart === 0) {
+          this.refused = true;
+          this.decoder.close();
+          this.blank();
+          onChange();
+          return;
         }
         this.next = from + count;
         if (count === 0) this.next = this.times.length;
@@ -394,14 +418,14 @@ const Viewer = (() => {
     report() {
       return tiles.map(tile => ({
         camera: tile.info.label, frames: tile.times.length, fed: tile.next, shown: tile.shown, waiting: tile.queue.length, problem: tile.problem,
-        asked: tile.config && (tile.config.hardwareAcceleration || 'no-preference'), fellBack: tile.fellBack,
+        asked: ACCELERATION[decoding], refused: tile.refused,
       }));
     },
 
     get state() {
       const showing = tiles.filter(tile => tile.visible && tile.current).length;
-      const fellBack = tiles.filter(tile => tile.fellBack).length;
-      return { startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing, decoding, fellBack };
+      const refused = tiles.filter(tile => tile.refused).length;
+      return { startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing, decoding, refused };
     },
   };
 })();
