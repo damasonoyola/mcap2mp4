@@ -29,6 +29,10 @@ env:
   FFMPEG_WINDOWS_SHA256: 65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
   # The Tauri command line tool, as the tested installers were packaged with it.
   TAURI_CLI_VERSION: 2.13.0
+  # On CI the bundler leaves out the step that lays out the .dmg window (the background
+  # with its arrow, and where the two icons sit), because it needs Finder. GitHub's macOS
+  # machines have one, so the step is kept.
+  TAURI_BUNDLER_DMG_IGNORE_CI: "true"
 
 jobs:
   # A release is named by its tag, and the installers by the version in Cargo.toml: the two
@@ -215,7 +219,7 @@ jobs:
           {
             echo "Installers for macOS (.dmg, Apple Silicon), Windows (.exe, 64-bit) and Linux (.AppImage, x86-64)."
             echo
-            echo "The files are not signed: macOS and Windows warn on first run (macOS: right-click, Open; Windows: More info, Run anyway)."
+            echo "The files are not signed with a developer certificate, so macOS and Windows warn on first run. macOS: try to open the app once, then choose Open Anyway under System Settings, Privacy & Security. Windows: More info, then Run anyway."
             echo
             echo "Check a download against SHA256SUMS.txt before running it."
             echo

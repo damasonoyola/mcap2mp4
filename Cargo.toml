@@ -1,6 +1,6 @@
 [package]
 name = "mcap2mp4"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 description = "Turns camera recordings (MCAP with H.264 or H.265 video) into MP4 files"
