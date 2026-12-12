@@ -1,5 +1,6 @@
 //! Engine behind mcap2mp4: reads camera recordings (MCAP) and writes MP4 files.
 
+pub mod applog;
 pub mod clips;
 pub mod convert;
 pub mod encode;

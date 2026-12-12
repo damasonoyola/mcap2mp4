@@ -438,7 +438,10 @@ fn cancelling_a_reencode_leaves_no_partial_file() {
         &cancel,
     );
     assert!(result.unwrap_err().is::<convert::Cancelled>());
-    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    assert_eq!(file_names(&out), Vec::<String>::new());
+    // The run's log says how it ended.
+    let log = std::fs::read_to_string(out.join(mcap2mp4::applog::CONVERSION_LOG_NAME)).unwrap();
+    assert!(log.trim_end().ends_with("result: stopped"), "{log}");
 }
 
 #[test]
@@ -637,10 +640,7 @@ fn a_video_is_kept_as_recorded_when_reencoding_would_not_make_it_smaller() {
     assert_eq!((got.codec, got.decoded), (ff::codec::Id::HEVC, 24));
     // Neither leaves its other file behind.
     for folder in ["lossless", "rough"] {
-        let names: Vec<_> = std::fs::read_dir(dir.path().join(folder))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
+        let names = file_names(&dir.path().join(folder));
         assert_eq!(names.len(), 2, "{folder}: {names:?}");
     }
 }
@@ -672,10 +672,13 @@ fn convert_measured(frames: Vec<Vec<u8>>, target: f64, dir: &Path) -> (Summary, 
 }
 
 /// Every file in a folder, so leftovers from measuring would show.
+/// The files a run left in its output folder, other than its log (every run writes one,
+/// even a stopped run: it says what happened).
 fn file_names(folder: &Path) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name != mcap2mp4::applog::CONVERSION_LOG_NAME)
         .collect();
     names.sort();
     names

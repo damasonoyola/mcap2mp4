@@ -1,6 +1,7 @@
 //! The window: a web page (`ui/`) shown in the system's web view, with the engine behind
 //! it. The page asks for work through the commands here; nothing in it touches files.
 
+use crate::applog;
 use crate::clips;
 use crate::convert::{self, Cancelled, Event, Options};
 use crate::library::Library;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, Response};
 use tauri::menu::{Menu, MenuItemBuilder, MenuItemKind, PredefinedMenuItem};
 use tauri::{Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 #[derive(Default)]
 struct Session {
@@ -58,8 +59,11 @@ struct Start {
     /// Developer aids for looking at states that otherwise need clicks or another system:
     /// MCAP2MP4_CONVERT=1 converts as soon as the recordings are read, MCAP2MP4_SHOW opens
     /// a sheet (options) or the viewer (view), MCAP2MP4_AT jumps the viewer that
-    /// many seconds in, MCAP2MP4_DECODING tries a decoding choice without saving it, MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another
-    /// system's look (macos, windows, linux).
+    /// many seconds in, MCAP2MP4_DECODING tries a decoding choice without saving it,
+    /// MCAP2MP4_SCHEME forces light or dark, MCAP2MP4_OS shows another system's look
+    /// (macos, windows, linux). MCAP2MP4_OUT saves this session's videos, pictures and
+    /// clips in that folder instead of beside the recordings, so a check leaves nothing
+    /// among them; MCAP2MP4_SEND_LOGS does what the Send Logs menu item does.
     convert: bool,
     show: Option<String>,
     at: Option<f64>,
@@ -700,13 +704,90 @@ fn file_browser(path: &Path) -> Command {
     command
 }
 
-/// Developer aid: problems in the page's own code are printed where the program was started.
+/// Problems in the page's own code, and its playback checks: printed where the program was
+/// started, and kept in the program log (a Windows window program has nowhere to print).
 #[tauri::command]
 fn page_error(message: String) {
     eprintln!("mcap2mp4 page: {message}");
+    applog::line(&format!("page: {message}"));
 }
 
 const SETTINGS_MENU_ID: &str = "settings";
+const SEND_LOGS_MENU_ID: &str = "send-logs";
+
+/// Zips the program log, the settings and a few facts about this computer into the
+/// documents folder's `mcap2mp4` folder, for the person to email. Recordings and videos
+/// are never included.
+fn save_logs_for_sending(app: &tauri::AppHandle) -> anyhow::Result<PathBuf> {
+    let mut entries = Vec::new();
+    if let Ok(folder) = app.path().app_log_dir() {
+        for name in [applog::OLD_NAME, applog::LOG_NAME] {
+            if let Ok(bytes) = std::fs::read(folder.join(name)) {
+                entries.push((name.to_string(), bytes));
+            }
+        }
+    }
+    if let Some(bytes) = settings_file(app).and_then(|file| std::fs::read(file).ok()) {
+        entries.push(("settings.json".to_string(), bytes));
+    }
+    let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
+    let memory = crate::machine::memory().map_or("unknown".to_string(), |b| {
+        format!("{:.1} GB", b as f64 / 1e9)
+    });
+    entries.push((
+        "computer.txt".to_string(),
+        format!("{}\n{cores} cores\n{memory} of memory\n", applog::about()).into_bytes(),
+    ));
+    let folder = app.path().document_dir()?.join("mcap2mp4");
+    std::fs::create_dir_all(&folder)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let out = folder.join(format!(
+        "mcap2mp4-logs-{}.zip",
+        timeutil::for_file_name(now)
+    ));
+    applog::line(&format!("logs saved for sending: {}", out.display()));
+    applog::write_zip(&out, &entries)?;
+    Ok(out)
+}
+
+/// Saves the logs (see [`save_logs_for_sending`]), shows the file, and says to email it.
+fn send_logs(app: &tauri::AppHandle) {
+    let (text, kind) = match save_logs_for_sending(app) {
+        Ok(out) => {
+            if let Ok(mut child) = file_browser(&out).spawn() {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            let name = out
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let folder = out.parent().map_or(String::new(), text);
+            (
+                format!(
+                    "The logs are saved as {name} in {folder}.\n\nPlease email this file to \
+                     the person who supports mcap2mp4 for you, with a few words on what you \
+                     were doing when the problem happened.\n\nIt holds the program's log \
+                     (what was converted and saved, and any errors), its settings and a \
+                     summary of this computer. It does not hold your recordings or videos, \
+                     but it does name their files and folders."
+                ),
+                MessageDialogKind::Info,
+            )
+        }
+        Err(e) => (
+            format!("The logs could not be saved: {e:#}"),
+            MessageDialogKind::Error,
+        ),
+    };
+    app.dialog()
+        .message(text)
+        .title("Send Logs")
+        .kind(kind)
+        .show(|_| {});
+}
 
 /// Puts "Settings…" in the menu bar where each system keeps it: in the program's own menu
 /// on macOS, and in the first menu elsewhere.
@@ -715,13 +796,14 @@ fn add_settings_to_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     let settings = MenuItemBuilder::with_id(SETTINGS_MENU_ID, "Settings…")
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
+    let send_logs = MenuItemBuilder::with_id(SEND_LOGS_MENU_ID, "Send Logs…").build(app)?;
     if let Some(MenuItemKind::Submenu(first)) = menu.items()?.first() {
         let separator = PredefinedMenuItem::separator(app)?;
         if cfg!(target_os = "macos") {
             // The program's menu opens with "About"; Settings goes right under it.
-            first.insert_items(&[&separator, &settings], 1)?;
+            first.insert_items(&[&separator, &settings, &send_logs], 1)?;
         } else {
-            first.insert_items(&[&settings, &separator], 0)?;
+            first.insert_items(&[&settings, &send_logs, &separator], 0)?;
         }
     }
     app.set_menu(menu)?;
@@ -738,16 +820,31 @@ pub fn run(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
         })
         .setup(|app| {
             let handle = app.handle();
+            if let Ok(folder) = handle.path().app_log_dir() {
+                applog::start(&folder);
+            }
             if let Some(file) = settings_file(handle) {
                 app.state::<Session>().places.lock().unwrap().settings = Settings::load(&file);
             }
             add_settings_to_menu(handle)?;
+            if let Some(folder) = std::env::var_os("MCAP2MP4_OUT") {
+                let session = app.state::<Session>();
+                session.places.lock().unwrap().choose(PathBuf::from(folder));
+            }
+            // Developer aid: what the Send Logs menu item does, without the click.
+            if std::env::var_os("MCAP2MP4_SEND_LOGS").is_some() {
+                let app = handle.clone();
+                std::thread::spawn(move || send_logs(&app));
+            }
             Ok(())
         })
         .on_menu_event(|app, event| {
             if event.id() == SETTINGS_MENU_ID {
                 // The page shows the sheet; it may be closing, then there is nobody to tell.
                 let _ = app.emit("open-settings", ());
+            } else if event.id() == SEND_LOGS_MENU_ID {
+                let app = app.clone();
+                std::thread::spawn(move || send_logs(&app));
             }
         })
         .invoke_handler(tauri::generate_handler![

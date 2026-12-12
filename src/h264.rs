@@ -59,9 +59,32 @@ fn nal_type(unit: &[u8]) -> u8 {
     unit[0] & 0x1f
 }
 
+/// The first byte of each unit of a frame, in order. Unlike [`nal_units`] this does not
+/// look for where a unit ends, so a caller that stops at the picture (by far the largest
+/// unit, and the last) never reads it. Indexing a long recording asks about every frame;
+/// reading them all through took as long as copying them.
+pub(crate) fn unit_headers(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut from = 0;
+    std::iter::from_fn(move || loop {
+        let start = find_start_code(data, from)? + 3;
+        from = start;
+        if let Some(&header) = data.get(start) {
+            return Some(header);
+        }
+    })
+}
+
+/// The type of the frame's first picture slice (unit types 1 to 5): it says what kind of
+/// frame this is, and every slice of a keyframe has the keyframe's type.
+fn first_slice_type(frame: &[u8]) -> Option<u8> {
+    unit_headers(frame)
+        .map(|header| header & 0x1f)
+        .find(|kind| (1..=NAL_IDR).contains(kind))
+}
+
 /// A keyframe can be decoded without any frame before it.
 pub fn is_keyframe(frame: &[u8]) -> bool {
-    nal_units(frame).any(|u| nal_type(u) == NAL_IDR)
+    first_slice_type(frame) == Some(NAL_IDR)
 }
 
 /// The stream's parameter sets (SPS and PPS) from this frame, in Annex-B form, if it
@@ -118,6 +141,21 @@ mod tests {
     fn keyframe_is_a_frame_with_an_idr_unit() {
         assert!(is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x65, 9]));
         assert!(!is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1, 0x41, 9]));
+    }
+
+    #[test]
+    fn the_first_slice_decides_and_the_rest_of_the_frame_is_not_read() {
+        // A frame is one picture: what follows its first slice is that slice's data, or
+        // more slices of the same kind. Bytes there that look like a keyframe unit do not
+        // make a keyframe of it.
+        assert!(!is_keyframe(&[0, 0, 1, 0x41, 9, 0, 0, 1, 0x65, 9]));
+        // A start code with nothing after it has no header to read.
+        assert!(!is_keyframe(&[0, 0, 1, 0x06, 1, 0, 0, 1]));
+        assert_eq!(
+            unit_headers(&[0, 0, 0, 1, 0x67, 0xaa, 0, 0, 1, 0x68, 0, 0, 1, 0x65, 7])
+                .collect::<Vec<_>>(),
+            [0x67, 0x68, 0x65]
+        );
     }
 
     #[test]

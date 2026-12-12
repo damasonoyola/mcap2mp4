@@ -1596,14 +1596,76 @@ pub fn convert(
     report: &mut dyn FnMut(Event),
     cancel: &AtomicBool,
 ) -> Result<Summary> {
-    let Some(reencode) = options.reencode else {
-        let backend = Ffmpeg {
-            reencode: None,
-            threads: 0,
-        };
-        return convert_with(&backend, inputs, options, report, cancel);
+    // Every line also goes to the program log and to this run's own log, written beside
+    // the manifest when the run ends, however it ends.
+    let mut log = crate::applog::ConversionLog::new(inputs, &describe(options));
+    let mut tee = |event: Event| {
+        if let Event::Log(line) = event {
+            log.add(line);
+            crate::applog::line(line);
+        }
+        report(event);
     };
-    convert_side_by_side(reencode, inputs, options, report, cancel)
+    let result = match options.reencode {
+        None => {
+            let backend = Ffmpeg {
+                reencode: None,
+                threads: 0,
+            };
+            convert_with(&backend, inputs, options, &mut tee, cancel)
+        }
+        Some(reencode) => convert_side_by_side(reencode, inputs, options, &mut tee, cancel),
+    };
+    let outcome = match &result {
+        Ok(s) => format!(
+            "{} video(s) written, {} failed, {} empty",
+            s.converted, s.failed, s.empty
+        ),
+        Err(e) if e.is::<Cancelled>() => "stopped".to_string(),
+        Err(e) => format!("failed: {e:#}"),
+    };
+    crate::applog::line(&format!(
+        "conversion into {}: {outcome}",
+        options.out_dir.display()
+    ));
+    if options.out_dir.is_dir() {
+        // A log that cannot be written must not undo the videos that were.
+        if let Err(e) = log.finish(&options.out_dir, &outcome) {
+            crate::applog::line(&format!("{e:#}"));
+        }
+    }
+    result
+}
+
+/// The options of a run, as its log states them.
+fn describe(options: &Options) -> String {
+    let mut parts = vec![if options.join {
+        "one video per camera".to_string()
+    } else {
+        "one video per file".to_string()
+    }];
+    if let Some(start) = options.start {
+        parts.push(format!("from {}", timeutil::exact(start)));
+    }
+    if let Some(end) = options.end {
+        parts.push(format!("to {}", timeutil::exact(end)));
+    }
+    if let Some(bytes) = options.split_bytes {
+        parts.push(format!("split before {bytes} bytes"));
+    }
+    parts.push(match options.reencode {
+        None => "copied as recorded".to_string(),
+        Some(r) => format!(
+            "re-encoded as {:?} (CRF {}, target SSIM {}, effort {}, at most {} high, keep the copy if smaller: {})",
+            r.codec,
+            r.crf,
+            r.target.map_or("none".to_string(), |t| t.to_string()),
+            r.effort,
+            r.max_height.map_or("any".to_string(), |h| h.to_string()),
+            r.keep_if_smaller
+        ),
+    });
+    parts.join(", ")
 }
 
 fn convert_with(
@@ -1826,92 +1888,107 @@ fn convert_files(
             .to_string_lossy()
             .to_string();
         let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
-        // A failure to write is the whole run's problem; a failure to read is this file's.
-        let mut write_error = None;
-        let read = reader::read_video(path, |frame| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Cancelled.into());
+        if let Some(topics) = outside_range(options, path) {
+            run.say(&format!("{name}: outside the time asked for, not read"));
+            if topics.is_empty() {
+                run.empty += 1;
+                run.problem("", format!("EMPTY - {name} has no camera video in it"));
             }
-            let key = (folder.clone(), frame.topic.to_string());
-            let track = tracks
-                .entry(key)
-                .or_insert_with(|| Track::new(frame.topic, next_track_id()));
-            let mut step = || -> Result<()> {
-                if track.breaks_here(options, &frame) {
-                    let mut finished = std::mem::replace(track, track.successor(next_track_id()));
-                    if options.join {
-                        run.finalize(finished, None)?;
-                    } else {
-                        let report = &mut run.report;
-                        let mut say = |line: &str| report(Event::Log(line));
-                        finished.close_part(&mut Ctx {
+            // Its cameras are still known, so one with no video in the range is listed.
+            for topic in topics {
+                tracks
+                    .entry((folder.clone(), topic.clone()))
+                    .or_insert_with(|| Track::new(&topic, next_track_id()));
+            }
+        } else {
+            // A failure to write is the whole run's problem; a failure to read is this file's.
+            let mut write_error = None;
+            let read = reader::read_video(path, |frame| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Cancelled.into());
+                }
+                let key = (folder.clone(), frame.topic.to_string());
+                let track = tracks
+                    .entry(key)
+                    .or_insert_with(|| Track::new(frame.topic, next_track_id()));
+                let mut step = || -> Result<()> {
+                    if track.breaks_here(options, &frame) {
+                        let mut finished =
+                            std::mem::replace(track, track.successor(next_track_id()));
+                        if options.join {
+                            run.finalize(finished, None)?;
+                        } else {
+                            let report = &mut run.report;
+                            let mut say = |line: &str| report(Event::Log(line));
+                            finished.close_part(&mut Ctx {
+                                cancel,
+                                say: &mut say,
+                            })?;
+                            closed_in_file.push(finished);
+                        }
+                    }
+                    let report = &mut run.report;
+                    let mut say = |line: &str| report(Event::Log(line));
+                    track.feed(
+                        backend,
+                        options,
+                        &frame,
+                        &mut Ctx {
                             cancel,
                             say: &mut say,
-                        })?;
-                        closed_in_file.push(finished);
-                    }
-                }
-                let report = &mut run.report;
-                let mut say = |line: &str| report(Event::Log(line));
-                track.feed(
-                    backend,
-                    options,
-                    &frame,
-                    &mut Ctx {
-                        cancel,
-                        say: &mut say,
-                    },
-                )
-            };
-            let fed = step().inspect_err(|e| write_error = Some(format!("{e:#}")));
-            frames_read += 1;
-            if options.reencode.is_some() && reported.elapsed() >= PROGRESS_EVERY {
-                reported = std::time::Instant::now();
-                let rate = frames_read as f64 / started.elapsed().as_secs_f64();
-                run.say(&format!(
-                    "    re-encoding: {frames_read} frames so far, {rate:.0} a second"
-                ));
-            }
-            fed
-        });
-        match read {
-            Err(e) if e.is::<Cancelled>() => return Err(e),
-            Err(e) if write_error.is_some() => return Err(e),
-            Err(e) => {
-                run.say(&format!("{name}: cannot be read"));
-                run.failed += 1;
-                run.problem("", format!("FAILED - {name}: {e:#}"));
-            }
-            Ok(read) => {
-                let cut = if read.cut_off.is_some() {
-                    ", cut off (all complete frames kept)"
-                } else {
-                    ""
+                        },
+                    )
                 };
-                run.say(&format!("{name}: {} video frames{cut}", read.frames));
-                if read.frames == 0 {
-                    run.empty += 1;
-                    run.problem("", format!("EMPTY - {name} has no camera video in it"));
+                let fed = step().inspect_err(|e| write_error = Some(format!("{e:#}")));
+                frames_read += 1;
+                if options.reencode.is_some() && reported.elapsed() >= PROGRESS_EVERY {
+                    reported = std::time::Instant::now();
+                    let rate = frames_read as f64 / started.elapsed().as_secs_f64();
+                    run.say(&format!(
+                        "    re-encoding: {frames_read} frames so far, {rate:.0} a second"
+                    ));
                 }
-                if read.unreadable > 0 {
+                fed
+            });
+            match read {
+                Err(e) if e.is::<Cancelled>() => return Err(e),
+                Err(e) if write_error.is_some() => return Err(e),
+                Err(e) => {
+                    run.say(&format!("{name}: cannot be read"));
                     run.failed += 1;
-                    run.problem(
+                    run.problem("", format!("FAILED - {name}: {e:#}"));
+                }
+                Ok(read) => {
+                    let cut = if read.cut_off.is_some() {
+                        ", cut off (all complete frames kept)"
+                    } else {
+                        ""
+                    };
+                    run.say(&format!("{name}: {} video frames{cut}", read.frames));
+                    if read.frames == 0 {
+                        run.empty += 1;
+                        run.problem("", format!("EMPTY - {name} has no camera video in it"));
+                    }
+                    if read.unreadable > 0 {
+                        run.failed += 1;
+                        run.problem(
                         "",
                         format!(
                             "FAILED - {name}: {} video messages could not be read and were left out",
                             read.unreadable
                         ),
                     );
-                }
-                let cut_off = u32::from(read.cut_off.is_some());
-                for track in tracks.values_mut().filter(|t| t.touched) {
-                    track.cut_off_sources += cut_off;
-                    track.touched = false;
-                }
-                // A track closed by a break was fed by this file too.
-                for track in closed_in_file.iter_mut().filter(|t| t.touched) {
-                    track.cut_off_sources += cut_off;
-                    track.touched = false;
+                    }
+                    let cut_off = u32::from(read.cut_off.is_some());
+                    for track in tracks.values_mut().filter(|t| t.touched) {
+                        track.cut_off_sources += cut_off;
+                        track.touched = false;
+                    }
+                    // A track closed by a break was fed by this file too.
+                    for track in closed_in_file.iter_mut().filter(|t| t.touched) {
+                        track.cut_off_sources += cut_off;
+                        track.touched = false;
+                    }
                 }
             }
         }
@@ -1936,6 +2013,26 @@ fn convert_files(
         run.finalize(track, None)?;
     }
     Ok(())
+}
+
+/// A recording that ends this long before the time asked for is still read: the frames
+/// since its last keyframe lead up to the first frame wanted. The cameras seen send a
+/// keyframe at least every 1.4 s.
+const LEAD_IN_NS: u64 = 30 * 1_000_000_000;
+
+/// The video topics of a recording that lies wholly outside the time range asked for, by
+/// its summary, so it need not be read (a clip from hours of recordings would otherwise
+/// read them all). None when it may hold frames that are wanted, or cannot say.
+fn outside_range(options: &Options, path: &Path) -> Option<std::collections::BTreeSet<String>> {
+    if options.start.is_none() && options.end.is_none() {
+        return None;
+    }
+    let outline = reader::outline(path)?;
+    let before = options
+        .start
+        .is_some_and(|start| outline.end.saturating_add(LEAD_IN_NS) < start);
+    let after = options.end.is_some_and(|end| outline.start > end);
+    (before || after).then_some(outline.topics)
 }
 
 fn csv_field(text: &str) -> String {
@@ -2393,6 +2490,74 @@ mod tests {
             summary.rows[0].status,
             "OK (starts 0.10 s before the time asked for, at the keyframe before it)"
         );
+    }
+
+    #[test]
+    fn recordings_outside_the_time_asked_for_are_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let minute = 60 * S;
+        // Long before the range (with a camera of its own), ending 10 s before it, holding
+        // it, and after it.
+        let mut early = burst("front_video", T0, 8, 1);
+        early.extend(burst("back_video", T0, 8, 1));
+        let inputs = [
+            write_recording(dir.path(), "a.mcap", &early),
+            write_recording(
+                dir.path(),
+                "b.mcap",
+                &burst("front_video", T0 + 10 * minute - 11 * S, 8, 1),
+            ),
+            write_recording(
+                dir.path(),
+                "c.mcap",
+                &burst("front_video", T0 + 10 * minute, 12, 1),
+            ),
+            write_recording(
+                dir.path(),
+                "d.mcap",
+                &burst("front_video", T0 + 20 * minute, 8, 1),
+            ),
+        ];
+        let recorder = Recorder::default();
+        let options = Options {
+            start: Some(T0 + 10 * minute + 4 * FRAME),
+            end: Some(T0 + 10 * minute + 7 * FRAME),
+            ..options(&dir.path().join("out"))
+        };
+        let mut said = Vec::new();
+        let summary = convert_with(
+            &recorder,
+            &inputs,
+            &options,
+            &mut |event| {
+                if let Event::Log(line) = event {
+                    said.push(line.to_string());
+                }
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let not_read =
+            |name: &str| said.contains(&format!("{name}: outside the time asked for, not read"));
+        assert!(not_read("a.mcap") && not_read("d.mcap"), "{said:?}");
+        // One that ends just before the range may hold the frames leading up to it.
+        assert!(!not_read("b.mcap") && !not_read("c.mcap"), "{said:?}");
+        let videos = recorder.videos.borrow();
+        assert_eq!(
+            times(&videos[0]),
+            (4..8)
+                .map(|i| T0 + 10 * minute + i * FRAME)
+                .collect::<Vec<_>>()
+        );
+        // The camera only the unread recording holds is still listed, as it was when
+        // every recording was read.
+        let empty: Vec<_> = summary
+            .rows
+            .iter()
+            .filter(|row| row.status.starts_with("EMPTY"))
+            .map(|row| row.camera.as_str())
+            .collect();
+        assert_eq!(empty, ["back"], "{:?}", summary.rows);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //!
 //! Frames are in Annex-B form, as in `h264`; only the unit header differs.
 
-use crate::h264::nal_units;
+use crate::h264::{nal_units, unit_headers};
 
 const NAL_VPS: u8 = 32;
 const NAL_SPS: u8 = 33;
@@ -13,15 +13,23 @@ fn nal_type(unit: &[u8]) -> u8 {
     (unit[0] >> 1) & 0x3f
 }
 
+/// The type of the frame's first picture slice (unit types 0 to 31), found without reading
+/// the slice (see `h264::unit_headers`).
+fn first_slice_type(frame: &[u8]) -> Option<u8> {
+    unit_headers(frame)
+        .map(|header| (header >> 1) & 0x3f)
+        .find(|kind| *kind < NAL_VPS)
+}
+
 /// A keyframe can be decoded without any frame before it (unit types 16 to 23).
 pub fn is_keyframe(frame: &[u8]) -> bool {
-    nal_units(frame).any(|u| (16..=23).contains(&nal_type(u)))
+    first_slice_type(frame).is_some_and(|kind| (16..=23).contains(&kind))
 }
 
 /// A leading picture of a CRA keyframe that refers to pictures before that keyframe (RASL,
 /// unit types 8 and 9). It cannot be decoded when decoding starts at that keyframe.
 pub fn needs_pictures_before_keyframe(frame: &[u8]) -> bool {
-    nal_units(frame).any(|u| matches!(nal_type(u), 8 | 9))
+    matches!(first_slice_type(frame), Some(8 | 9))
 }
 
 /// The stream's parameter sets (VPS, SPS and PPS) from this frame, in Annex-B form, if it
@@ -101,6 +109,26 @@ mod tests {
         // Type 19 (IDR) and type 1 (an ordinary picture); the type is in bits 1 to 6.
         assert!(is_keyframe(&frame_with(&SPS, 19 << 1)));
         assert!(!is_keyframe(&[0, 0, 1, 1 << 1, 1, 9]));
+    }
+
+    #[test]
+    fn the_first_slice_says_what_the_frame_is() {
+        // An ordinary picture whose data holds bytes that look like an IDR unit is not a
+        // keyframe, and a RASL picture (type 9) is known by its first slice alone.
+        assert!(!is_keyframe(&[0, 0, 1, 1 << 1, 1, 9, 0, 0, 1, 19 << 1, 1]));
+        assert!(needs_pictures_before_keyframe(&[0, 0, 1, 9 << 1, 1, 9]));
+        assert!(!needs_pictures_before_keyframe(&[
+            0,
+            0,
+            1,
+            1 << 1,
+            1,
+            0,
+            0,
+            1,
+            9 << 1,
+            1
+        ]));
     }
 
     #[test]

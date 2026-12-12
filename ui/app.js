@@ -193,7 +193,7 @@ function setTab(tab) {
 // Decodes one keyframe with the web view's own decoder, which is closed when done.
 async function decodePicture(codec, data) {
   const { config } = await Viewer.decoderConfig(codec);
-  if (!config) throw new Error('this computer cannot decode it the way chosen in Settings');
+  if (!config) throw new Error('this computer has no decoder for it');
   return new Promise((resolve, reject) => {
     const decoder = new VideoDecoder({ output: resolve, error: reject });
     const finish = () => { if (decoder.state !== 'closed') decoder.close(); };
@@ -674,11 +674,14 @@ function showSettings(settings) {
   $('settings-problem').hidden = true;
 }
 
-// Says so when this computer refuses what was chosen for some cameras; those do not play.
+// Says so when this computer does not do what was chosen for every camera.
 function showDecodingNote() {
-  const { refused, decoding } = Viewer.state;
-  $('decoding-note').hidden = refused === 0;
-  $('decoding-note').textContent = `This computer cannot use ${decoding} decoding for ${plural(refused, 'camera', 'cameras')}, so ${refused === 1 ? 'it does' : 'they do'} not play. Choose another way to play ${refused === 1 ? 'it' : 'them'}.`;
+  const { fellBack, refused, decoding } = Viewer.state;
+  const notes = [];
+  if (fellBack) notes.push(`This computer cannot use ${decoding} decoding for ${plural(fellBack, 'camera', 'cameras')}, so ${fellBack === 1 ? 'it plays' : 'they play'} with automatic decoding.`);
+  if (refused) notes.push(`${plural(refused, 'camera', 'cameras')} cannot be played on this computer.`);
+  $('decoding-note').hidden = !notes.length;
+  $('decoding-note').textContent = notes.join(' ');
 }
 
 async function changeDecoding(choice) {

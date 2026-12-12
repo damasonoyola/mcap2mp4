@@ -333,6 +333,23 @@ main.viewing { padding: var(--toolbar-height) 0 var(--transport-height, var(--fo
   padding: 0 12px;
 }
 
+/* What is not as chosen or as recorded on this camera; stays while the pictures play. */
+.tile-warning {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #ffd27a;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.tile-warning[hidden] { display: none; }
+/* The note in the middle moves up to leave room. */
+.tile-note:has(+ .tile-warning:not([hidden])) { bottom: 56px; }
+
 /* Each camera's own Save Picture button. */
 .tile-save {
   position: absolute;

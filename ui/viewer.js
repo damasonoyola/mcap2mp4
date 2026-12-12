@@ -33,25 +33,36 @@ const Viewer = (() => {
   // Frame times are sent to the decoder as whole microseconds from the start.
   const stamp = ms => Math.round((ms - startMs) * 1000);
 
-  // How to start a decoder for a stream under the choice in Settings, or null when the web
-  // view refuses that choice. A refused choice is never swapped for another: the camera
-  // does not play until the choice is changed.
-  async function decoderConfig(codec) {
-    const wanted = { codec, optimizeForLatency: true, hardwareAcceleration: ACCELERATION[decoding] };
+  const supported = async config => {
     try {
-      if ((await VideoDecoder.isConfigSupported(wanted)).supported) return { config: wanted };
+      return (await VideoDecoder.isConfigSupported(config)).supported;
     } catch {
-      // Treated as refused.
+      return false;
     }
-    return { config: null };
+  };
+
+  // How to start a decoder for a stream under the choice in Settings. When the web view
+  // refuses that choice the camera plays with automatic decoding instead, and says so
+  // (`fellBack`); `config` is null only when it cannot be played at all.
+  async function decoderConfig(codec) {
+    const automatic = { codec, optimizeForLatency: true, hardwareAcceleration: ACCELERATION.automatic };
+    const wanted = { ...automatic, hardwareAcceleration: ACCELERATION[decoding] };
+    if (await supported(wanted)) return { config: wanted, fellBack: false };
+    if (decoding !== 'automatic' && await supported(automatic)) return { config: automatic, fellBack: true };
+    return { config: null, fellBack: false };
   }
 
   // A decoder given this many frames since it started without putting out one picture is
-  // taken as refusing the choice. WebKit's software decoder on macOS does this: it accepts
-  // the choice, then holds every picture until a flush, which playback never does.
+  // taken as not working: the choice in Settings is dropped for automatic decoding, and if
+  // that does the same the camera is not played.
   const STALL_FRAMES = 48;
 
-  const refusedText = () => `This computer cannot play this camera with ${decoding} decoding. Choose another way in Settings.`;
+  // A camera is judged over this long a stretch of playing: whether it shows the pictures
+  // it has for it, or falls behind.
+  const JUDGE_MS = 3000;
+
+  // What goes into the program's log (see `page_error` in the program).
+  const log = message => { invoke('page_error', { message: `viewer: ${message}` }).catch(() => {}); };
 
   class Tile {
     constructor(index, info, host) {
@@ -66,7 +77,10 @@ const Viewer = (() => {
       this.generation = 0;      // bumped on every jump, so late results are dropped
       this.fetching = false;
       this.problem = null;
-      this.refused = false;     // the web view refused the decoding chosen in Settings
+      this.refused = false;     // the web view cannot play this camera at all
+      this.fellBack = false;    // plays with automatic decoding, the choice in Settings refused
+      this.behind = false;      // shows fewer pictures than the camera recorded
+      this.watch = null;        // { wall, at, shown } where the stretch being judged began
       this.shown = 0;           // pictures put on screen, for checking playback
 
       this.box = document.createElement('div');
@@ -87,7 +101,10 @@ const Viewer = (() => {
         event.stopPropagation();
         onSave(index);
       };
-      this.box.append(this.canvas, this.name, this.note, this.save);
+      this.warning = document.createElement('div');
+      this.warning.className = 'tile-warning';
+      this.warning.hidden = true;
+      this.box.append(this.canvas, this.name, this.note, this.warning, this.save);
       this.box.onclick = () => setSolo(solo === index ? null : index);
       host.append(this.box);
       new ResizeObserver(() => this.fit()).observe(this.box);
@@ -115,12 +132,60 @@ const Viewer = (() => {
     // Works out how this camera's decoder is started under the current choice.
     async chooseDecoder() {
       if (this.problem) return;
-      ({ config: this.config } = await decoderConfig(this.info.codec));
+      ({ config: this.config, fellBack: this.fellBack } = await decoderConfig(this.info.codec));
       this.refused = this.config === null;
+      this.behind = false;
+      this.watch = null;
+      if (this.fellBack) log(`${this.info.label}: ${decoding} decoding refused, playing with automatic decoding`);
       if (this.refused) {
+        log(`${this.info.label}: no decoder for ${this.info.codec}`);
         if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
         this.blank();
       }
+      this.warn();
+    }
+
+    // The standing note on the camera: what is not as chosen or not as recorded. It stays
+    // while the pictures play, unlike the note in the middle.
+    warn() {
+      const parts = [];
+      if (this.fellBack) parts.push(`Playing with automatic decoding: this computer cannot use ${decoding} decoding for this camera.`);
+      if (this.behind) {
+        parts.push(`This computer cannot keep up with this camera: ${this.behind} pictures a second shown.`
+          + (decoding === 'software' ? ' Software decoding is the slowest; choose another way in Settings.' : ''));
+      }
+      this.warning.textContent = parts.join(' ');
+      this.warning.hidden = !parts.length;
+    }
+
+    // While playing at normal speed or slower, compares the pictures shown over a stretch
+    // with the frames the camera recorded for it. A camera that falls short says so: a
+    // decoder that is too slow drops pictures without any error.
+    judge(wall) {
+      // Not while the window is covered or the timer is stepping: then few pictures are
+      // shown whatever the decoder does, and nobody is looking.
+      if (!playing || speed > 1 || !this.visible || this.problem || this.refused || timerDriven || document.hidden) {
+        this.watch = null;
+        return;
+      }
+      if (!this.watch) {
+        this.watch = { wall, at: nowMs, shown: this.shown };
+        return;
+      }
+      if (wall - this.watch.wall < JUDGE_MS) return;
+      const expected = this.frameAt(nowMs) - this.frameAt(this.watch.at);
+      const got = this.shown - this.watch.shown;
+      const seconds = (wall - this.watch.wall) / 1000;
+      this.watch = { wall, at: nowMs, shown: this.shown };
+      // Too few frames to tell: the camera ended, or the recording paused.
+      if (expected < 12) return;
+      // Harder to clear than to raise, so the note does not flicker.
+      const short = got < expected * (this.behind ? 0.9 : 0.75);
+      const rate = `${Math.round(got / seconds)} of ${Math.round(expected / seconds)}`;
+      if (short && !this.behind) log(`${this.info.label}: cannot keep up, ${rate} pictures a second shown (${decoding} decoding)`);
+      if (!short && this.behind) log(`${this.info.label}: keeping up again`);
+      this.behind = short ? rate : false;
+      this.warn();
     }
 
     fail(text) {
@@ -167,7 +232,15 @@ const Viewer = (() => {
       for (const picture of this.queue) picture.close();
       this.queue = [];
       this.fetching = false;
+      this.watch = null;
       if (this.problem || this.refused || !this.times.length) return;
+      // Past the camera's last frame there is nothing to decode. Starting at its last
+      // keyframe would put a picture from before on screen for a moment.
+      if (ms > this.times[this.times.length - 1] + 1000) {
+        this.next = this.times.length;
+        this.blank();
+        return;
+      }
       const target = this.frameAt(ms);
       let from = Math.max(target, 0);
       while (from > 0 && !(this.keys[from] & KEY)) from--;
@@ -191,7 +264,7 @@ const Viewer = (() => {
       if (this.current) this.current.close();
       this.current = null;
       if (this.canvas.width) this.canvas.getContext('2d').clearRect(0, 0, this.canvas.width, this.canvas.height);
-      this.note.textContent = this.refused ? refusedText() : 'No video at this moment';
+      this.note.textContent = this.refused ? 'This computer cannot play this camera.' : 'No video at this moment';
       this.save.disabled = true;
     }
 
@@ -226,9 +299,22 @@ const Viewer = (() => {
           this.fedSinceStart++;
         }
         if (this.fedSinceStart >= STALL_FRAMES && this.outputSinceStart === 0) {
-          this.refused = true;
           this.decoder.close();
-          this.blank();
+          const automatic = ACCELERATION.automatic;
+          if (this.config.hardwareAcceleration !== automatic) {
+            // The choice in Settings took frames and gave no picture: play without it.
+            log(`${this.info.label}: ${decoding} decoding took ${this.fedSinceStart} frames and gave no picture, playing with automatic decoding`);
+            this.config = { ...this.config, hardwareAcceleration: automatic };
+            this.fellBack = true;
+            // Judged again from here: it showed nothing only because of the decoder dropped.
+            this.behind = false;
+            this.warn();
+            this.jump(nowMs);
+          } else {
+            log(`${this.info.label}: the decoder took ${this.fedSinceStart} frames and gave no picture`);
+            this.refused = true;
+            this.blank();
+          }
           onChange();
           return;
         }
@@ -337,11 +423,16 @@ const Viewer = (() => {
     onChange();
   }
 
-  function tick() {
-    rafId = requestAnimationFrame(tick);
+  let lastStep = 0;         // when the clock was last moved on
+  let timerSteps = 0;       // steps the timer below had to make, for checking playback
+  let timerDriven = false;  // the last step came from the timer, not from drawing
+
+  // Moves the clock on and gives every camera its turn.
+  function step() {
+    lastStep = performance.now();
     if (!active) return;
     if (playing) {
-      nowMs = anchor.time + (performance.now() - anchor.wall) * speed;
+      nowMs = anchor.time + (lastStep - anchor.wall) * speed;
       if (nowMs >= endMs) {
         nowMs = endMs;
         playing = false;
@@ -351,8 +442,26 @@ const Viewer = (() => {
     for (const tile of tiles) {
       tile.pump();
       tile.present();
+      tile.judge(lastStep);
     }
   }
+
+  function tick() {
+    rafId = requestAnimationFrame(tick);
+    timerDriven = false;
+    step();
+  }
+
+  // The web view calls `tick` only while it draws the window, and may stop without a word
+  // (a window that is covered, or not yet on screen). Playing was then seen to stand still
+  // with no error. A timer keeps the clock and the cameras going, and says so in the log.
+  setInterval(() => {
+    const late = performance.now() - lastStep;
+    if (!rafId || !active || late < 250) return;
+    if (timerSteps++ % 50 === 0) log(`no draw callback for ${Math.round(late)} ms (page ${document.visibilityState}, ${playing ? 'playing' : 'paused'}); stepping from a timer`);
+    timerDriven = true;
+    step();
+  }, 100);
 
   return {
     SPEEDS,
@@ -418,14 +527,19 @@ const Viewer = (() => {
     report() {
       return tiles.map(tile => ({
         camera: tile.info.label, frames: tile.times.length, fed: tile.next, shown: tile.shown, waiting: tile.queue.length, problem: tile.problem,
-        asked: ACCELERATION[decoding], refused: tile.refused,
+        asked: tile.config ? tile.config.hardwareAcceleration : null, refused: tile.refused, fellBack: tile.fellBack, behind: tile.behind,
+        warning: tile.warning.textContent,
       }));
     },
 
     get state() {
       const showing = tiles.filter(tile => tile.visible && tile.current).length;
-      const refused = tiles.filter(tile => tile.refused).length;
-      return { startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing, decoding, refused };
+      const count = what => tiles.filter(tile => tile[what]).length;
+      return {
+        startMs, endMs, nowMs, playing, speed, solo, cameras: tiles.length, showing, decoding,
+        refused: count('refused'), fellBack: count('fellBack'), behind: count('behind'),
+        timerSteps, page: document.visibilityState,
+      };
     },
   };
 })();

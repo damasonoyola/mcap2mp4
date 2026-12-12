@@ -141,6 +141,38 @@ pub fn video_topics(path: &Path) -> Result<std::collections::BTreeSet<String>> {
     Ok(topics)
 }
 
+/// What a recording's summary says about it: when its messages start and end, and its
+/// video topics.
+pub struct Outline {
+    pub start: u64,
+    pub end: u64,
+    pub topics: std::collections::BTreeSet<String>,
+}
+
+/// A recording's outline from the summary at the end of the file, without reading the
+/// recording. None when it has no usable summary (a recording cut off mid-write, or an
+/// empty one): then only reading it through tells.
+pub fn outline(path: &Path) -> Option<Outline> {
+    let file = File::open(path).ok()?;
+    // SAFETY: as in read_video.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let summary = mcap::Summary::read(&map).ok()??;
+    let stats = summary.stats.as_ref()?;
+    if stats.message_count == 0 || summary.channels.is_empty() {
+        return None;
+    }
+    Some(Outline {
+        start: stats.message_start_time,
+        end: stats.message_end_time,
+        topics: summary
+            .channels
+            .values()
+            .filter(|c| c.schema.as_ref().is_some_and(|s| s.name == VIDEO_SCHEMA))
+            .map(|c| c.topic.clone())
+            .collect(),
+    })
+}
+
 /// As [`read_video`], for a recording already in memory. Frame positions count from the
 /// start of `recording`.
 pub fn read_video_in(

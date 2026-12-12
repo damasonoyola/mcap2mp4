@@ -12,8 +12,11 @@ tauri-build = "2"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
+# CRC and deflate for the zip of logs that "Send Logs" makes; both already come with tauri.
+crc32fast = "1"
 enumset = "1"
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling"] }
+flate2 = "1"
 mcap = "0.26"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }

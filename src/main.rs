@@ -137,11 +137,36 @@ fn open_window(inputs: Vec<PathBuf>) -> ExitCode {
 }
 
 /// Says why the program cannot go on. A Windows release build has no terminal, so a
-/// double-click would otherwise do nothing at all.
+/// double-click would otherwise do nothing at all: there the message is shown in a box.
+/// Not when the error output goes somewhere (a file, a pipe, a script's terminal): a box
+/// waits for a click, and a program started by a script or over a remote login would then
+/// hang where nobody sees it.
 fn tell(message: &str) {
     eprintln!("{message}");
     #[cfg(windows)]
-    message_box(message);
+    if !error_output_goes_somewhere() {
+        message_box(message);
+    }
+}
+
+/// Whether what is printed as an error reaches a file, a pipe or a terminal. A window
+/// program started by a double-click has no error output at all.
+#[cfg(windows)]
+fn error_output_goes_somewhere() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetFileType(handle: *mut c_void) -> u32;
+    }
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const FILE_TYPE_UNKNOWN: u32 = 0;
+    // SAFETY: both calls only look at the process's own error handle; a null or invalid
+    // handle is answered with FILE_TYPE_UNKNOWN.
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        !handle.is_null() && handle as isize != -1 && GetFileType(handle) != FILE_TYPE_UNKNOWN
+    }
 }
 
 #[cfg(windows)]
