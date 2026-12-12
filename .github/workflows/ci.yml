@@ -8,6 +8,18 @@ on:
 permissions:
   contents: read
 
+env:
+  # The FFmpeg every system builds against, so what is tested is what is released.
+  # macOS and Linux compile it from FFmpeg's own repository at this commit: the 9.1 release
+  # branch as the app was tested with it (n9.1-34, 2026-12-09). The build fetches the tip
+  # of that branch, so a step below hands it this commit instead.
+  FFMPEG_COMMIT: 0cad0744d7b8346c4100412f72cf338f814862d9
+  # Windows links BtbN's prebuilt GPL build (it has libx264 and libx265): n9.1-7 of
+  # 2026-11-30, a month-end build, which BtbN keeps; its daily builds are deleted after two
+  # weeks. The checksum makes sure the file is the one pinned.
+  FFMPEG_WINDOWS_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip
+  FFMPEG_WINDOWS_SHA256: 65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
+
 jobs:
   build:
     strategy:
@@ -54,24 +66,48 @@ jobs:
         run: tools/build_encoders.sh "$HOME/encoders" --github-env >> "$GITHUB_ENV"
 
       # Compiling FFmpeg from source on Windows needs a second toolchain, so a prebuilt
-      # build is linked instead. It is BtbN's GPL build, which has libx264 and libx265 in
-      # it: FFmpeg n9.1-7 (the 9.1 release branch on 2026-11-30), a month-end build, which
-      # BtbN keeps; its daily builds are deleted after two weeks. The checksum makes sure
-      # the file is the one pinned. package.yml uses the same file.
+      # build is linked instead. It is the pinned build named at the top of this
+      # file.
       - name: FFmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip"
-          $sha256 = "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4"
-          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Invoke-WebRequest $env:FFMPEG_WINDOWS_URL -OutFile ffmpeg.zip
           $got = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash.ToLower()
-          if ($got -ne $sha256) { throw "ffmpeg.zip has SHA-256 $got, expected $sha256" }
+          if ($got -ne $env:FFMPEG_WINDOWS_SHA256) { throw "ffmpeg.zip has SHA-256 $got, expected $env:FFMPEG_WINDOWS_SHA256" }
           Expand-Archive ffmpeg.zip -DestinationPath C:\ffmpeg
           $dir = (Get-ChildItem C:\ffmpeg -Directory | Select-Object -First 1).FullName
           "FFMPEG_DIR=$dir" >> $env:GITHUB_ENV
           "$dir\bin" >> $env:GITHUB_PATH
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      # The build's own fetch (`git clone -b release/9.1 https://github.com/FFmpeg/FFmpeg`)
+      # is pointed at a local copy holding only the pinned commit, fetched from FFmpeg's
+      # repository by its full hash.
+      - name: FFmpeg source at the pinned commit (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          git init -q --bare "$HOME/ffmpeg-src"
+          git -C "$HOME/ffmpeg-src" fetch -q --depth=1 https://github.com/FFmpeg/FFmpeg "${FFMPEG_COMMIT}:refs/heads/release/9.1"
+          test "$(git -C "$HOME/ffmpeg-src" rev-parse refs/heads/release/9.1)" = "${FFMPEG_COMMIT}"
+          git config --global url."file://$HOME/ffmpeg-src".insteadOf https://github.com/FFmpeg/FFmpeg
+
+      # The Rust dependencies and the compiled FFmpeg, which take most of a build and
+      # change only with the lock file or a pin above. The program's own code is compiled
+      # every time. ci.yml and package.yml share this cache where they run on the same
+      # system. A tag's run can read only caches saved on main, so run Package by hand on
+      # main once after a pin changes.
+      - name: Build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-${{ matrix.os }}-${{ runner.arch }}-${{ env.FFMPEG_COMMIT }}-${{ env.FFMPEG_WINDOWS_SHA256 }}-${{ hashFiles('Cargo.lock', 'tools/build_encoders.sh') }}
+          restore-keys: |
+            build-${{ matrix.os }}-${{ runner.arch }}-${{ env.FFMPEG_COMMIT }}-${{ env.FFMPEG_WINDOWS_SHA256 }}-
 
       - name: Formatting
         if: runner.os == 'Linux'
