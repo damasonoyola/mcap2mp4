@@ -20,9 +20,9 @@ Turns MCAP camera recordings into MP4s.
 
 ## What it is
 
-A lot of robots and vehicles record their cameras into [MCAP](https://mcap.dev) files. You can't just open those in a video player, so getting a clip out usually meant asking someone to run a script.
+Robots/vehicles record their cameras into [MCAP](https://mcap.dev) files i.e. ROS. You can't just open those in a video player, so getting a clip out involves foxglove or other annoying methods.
 
-mcap2mp4 is a desktop app for Mac, Windows and Linux that does it for you. Drop in a folder of recordings and you get one MP4 per camera, joined across files, with every frame at the time it was recorded. The video is copied as recorded, not re-encoded, so it's fast and nothing is lost.
+mcap2mp4 is a desktop app for Mac, Windows and Linux that does it for you. Drop in a folder of recordings and you get one MP4 per camera, joined across files, with every frame at the time it was recorded, based off foxglove topics. The video is copied as recorded, not re-encoded, so it's fast and nothing is lost.
 
 It also does:
 
